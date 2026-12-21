@@ -1,0 +1,8 @@
+{
+  "active_template": "Quota Completed Notice",
+  "templates": {
+    "Quota Completed Notice": "Dear Applicant,\n\nGovt Hajj quota for both long and short package has been completed, plz keep on checking hajj app and hajj portal for further updates and announcement.",
+    "Flight Schedule": "Dear Applicant,\n\nThe Flight Schedule module is expected to launch shortly. Once live, you will be able to select your preferred flight dates on a first-come, first-served basis through the Pak Hajj portal/app.",
+    "Payment Window Reopening": "Dear Applicant,\n\nImportant Update: Hajj Payment Window Reopening\n\nThe payment window reopens on Monday, December 21, 2026, at 10:00 AM, on a first-come, first-served basis, subject to seat availability. Pay strictly via PSID, with each group member paying individually under their own PSID."
+  }
+}
