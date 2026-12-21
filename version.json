@@ -1,0 +1,5 @@
+{
+  "version": "1.0",
+  "download_url": "https://github.com/imtiazkhandco/hajj-auto-responder-config/releases/latest",
+  "notes": "Initial release with GitHub template sync, live pending counter, query/answer viewer, and auto/manual review modes."
+}
