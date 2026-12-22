@@ -19,7 +19,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -33,7 +33,7 @@ TEMPLATES_FILE = os.path.join(APP_DIR, "templates.json")
 PROFILE_DIR = os.path.join(APP_DIR, "hajj_browser_profile")
 TICKETS_URL = "https://hajj.mora.gov.pk/admin/queries/tickets"
 
-CENTRAL_API_URL = "https://script.google.com/macros/s/AKfycbwiXumRi1Mj3-8gs9yaXCqnIIeA7hPEewic-hMzTHNIHcPgJfQNUWXx11Ynw-BljAll/exec"
+CENTRAL_API_URL = "https://script.google.com/macros/s/AKfycbzC2uf5owP0as_fps_owkVrF2H8HAISL-e3MAPVV0e5b0Zua4Vi3g5kXfPrEgP5SI3E/exec"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/imtiazkhandco/hajj-auto-responder-config/main/version.json"
 CURRENT_USER = os.environ.get("USERNAME", "Operator")
 
@@ -50,10 +50,102 @@ DEFAULT_DATA = {
             "The Flight Schedule module is expected to launch shortly. "
             "Once live, you will be able to select your preferred flight dates on a first-come, first-served basis through the Pak Hajj portal/app."
         ),
+        "Payment Window Reopening": (
+            "Dear Applicant,\n\n"
+            "Important Update: Hajj Payment Window Reopening\n\n"
+            "The payment window reopens on Monday, December 21, 2026, at 10:00 AM, on a first-come, first-served basis, subject to seat availability. "
+            "Pay strictly via PSID, with each group member paying individually under their own PSID."
+        ),
     },
 }
 
+# ============================================================
+# SMART TEMPLATE MATCHING (ENGLISH + ROMAN URDU)
+# ============================================================
+SMART_MATCH_RULES = {
+    "quota": [
+        "quota", "quta", "seat", "seats", "balloting", "ballot", "apply",
+        "application", "new application", "register", "registration",
+        "remaining", "open", "closed", "short package", "long package",
+        "available", "vacancy", "slot", "slots",
+    ],
+    "flight": [
+        "flight", "schedule", "fly", "airline", "departure", "ticket",
+        "date", "plane", "airport", "pia", "saudia", "boarding", "parwaz",
+        "jahaz",
+    ],
+    "payment": [
+        "payment", "pay", "psid", "challan", "fee", "installment", "bank",
+        "deposit", "paid", "receipt", "voucher", "paisa", "amount", "cost",
+        "refund", "reopen", "window", "dues",
+    ],
+}
 
+
+def pick_best_template(
+    query_text: str, templates_dict: dict, fallback_name: str
+) -> tuple[str, str]:
+    """
+    Reads the pilgrim's query and scores each template in templates_dict.
+    Returns (chosen_template_name, reason).
+    """
+    q = (query_text or "").lower()
+    if not q or q == "(query text not found)":
+        return fallback_name, "no query text found -> used active template"
+
+    best_name = None
+    best_score = 0
+    best_hits = []
+
+    for tpl_name, tpl_body in templates_dict.items():
+        name_l = tpl_name.lower()
+        body_l = tpl_body.lower()
+        score = 0
+        hits = []
+
+        # 1) Check curated keyword rules matching this template's name
+        for group_key, keywords in SMART_MATCH_RULES.items():
+            if group_key in name_l:
+                for kw in keywords:
+                    if re.search(rf"\b{re.escape(kw)}\b", q):
+                        score += 3
+                        hits.append(kw)
+
+        # 2) Also match meaningful words from the template's own title
+        title_words = [
+            w
+            for w in re.findall(r"[a-z]{4,}", name_l)
+            if w not in ("notice", "reply", "update", "template", "dear", "applicant")
+        ]
+        for w in title_words:
+            if w in q and w not in hits:
+                score += 2
+                hits.append(w)
+
+        # 3) Light overlap check against the template body
+        body_words = set(re.findall(r"[a-z]{5,}", body_l)) - {
+            "applicant", "please", "checking", "portal", "further",
+            "updates", "through", "basis", "first",
+        }
+        for w in body_words:
+            if w in q and w not in hits:
+                score += 1
+                hits.append(w)
+
+        if score > best_score:
+            best_score = score
+            best_name = tpl_name
+            best_hits = hits
+
+    if best_name and best_score >= 2:
+        matched_str = ", ".join(best_hits[:4])
+        return best_name, f"matched [{matched_str}]"
+    return fallback_name, "no clear match -> used active template"
+
+
+# ============================================================
+# TEMPLATE STORAGE, CENTRAL SYNC & UPDATE CHECK
+# ============================================================
 def load_template_store() -> dict:
     if os.path.exists(TEMPLATES_FILE):
         try:
@@ -417,14 +509,21 @@ class App:
         self.auto_reply_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             row1,
-            text="Auto-Reply Mode (uncheck for manual review/template picker)",
+            text="Auto-Reply Mode (uncheck for manual review)",
             variable=self.auto_reply_var,
+        ).pack(side="left", padx=6)
+
+        self.smart_match_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            row1,
+            text="Smart-Match Template to Query",
+            variable=self.smart_match_var,
         ).pack(side="left", padx=6)
 
         row2 = tk.Frame(cfg)
         row2.pack(fill="x")
 
-        ttk.Label(row2, text="Active Auto-Reply Template:").pack(side="left", padx=(0, 6))
+        ttk.Label(row2, text="Fallback / Active Template:").pack(side="left", padx=(0, 6))
         self.active_tpl_var = tk.StringVar(value=self.store["active_template"])
         self.active_tpl_combo = ttk.Combobox(
             row2, textvariable=self.active_tpl_var, state="readonly", width=30
@@ -790,15 +889,21 @@ class App:
             q_txt.insert("1.0", query_text)
             q_txt.configure(state="disabled")
 
+            # Pre-select the smart-matched template in manual review too
+            suggested_name, reason = pick_best_template(
+                query_text, self.store["templates"], self.store["active_template"]
+            )
+
             picker = tk.Frame(win)
             picker.pack(fill="x", padx=12, pady=(0, 4))
             tk.Label(picker, text="Select Template:", font=("Segoe UI", 9, "bold")).pack(
                 side="left", padx=(0, 6)
             )
             names = list(self.store["templates"].keys())
-            pick_var = tk.StringVar(value=self.store["active_template"])
+            pick_var = tk.StringVar(value=suggested_name)
             combo = ttk.Combobox(picker, textvariable=pick_var, values=names, state="readonly", width=32)
             combo.pack(side="left")
+            tk.Label(picker, text=f"  ({reason})", font=("Segoe UI", 8), fg="#475569").pack(side="left")
 
             tk.Label(win, text="Reply to Send (editable):", font=("Segoe UI", 8, "bold"), fg="#15803d").pack(
                 anchor="w", padx=12, pady=(4, 0)
@@ -973,7 +1078,14 @@ class App:
 
                         if self.auto_reply_var.get():
                             active_name = self.store["active_template"]
-                            tpl_text = self.store["templates"].get(active_name, "")
+                            if self.smart_match_var.get():
+                                chosen_name, reason = pick_best_template(
+                                    query_text, self.store["templates"], active_name
+                                )
+                                self.log(f"Smart Match -> '{chosen_name}' ({reason})")
+                            else:
+                                chosen_name = active_name
+                            tpl_text = self.store["templates"].get(chosen_name, "")
                             reply_text = personalize(tpl_text, name)
                         else:
                             action, reply_text = self.prompt_manual_review(name, query_text)
