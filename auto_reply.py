@@ -41,16 +41,19 @@ DEFAULT_DATA = {
     "active_template": "Quota Completed Notice",
     "templates": {
         "Quota Completed Notice": (
+            "Keywords: quota, quta, seat, seats, balloting, ballot, new application, short package, long package\n"
             "Dear Applicant,\n\n"
             "Govt Hajj quota for both long and short package has been completed, "
             "plz keep on checking hajj app and hajj portal for further updates and announcement."
         ),
         "Flight Schedule": (
+            "Keywords: flight, schedule, fly, airline, departure, ticket, plane, airport, pia, saudia, parwaz, jahaz\n"
             "Dear Applicant,\n\n"
             "The Flight Schedule module is expected to launch shortly. "
             "Once live, you will be able to select your preferred flight dates on a first-come, first-served basis through the Pak Hajj portal/app."
         ),
         "Payment Window Reopening": (
+            "Keywords: payment, pay, psid, challan, fee, installment, bank, deposit, paid, receipt, voucher, dues, reopen\n"
             "Dear Applicant,\n\n"
             "Important Update: Hajj Payment Window Reopening\n\n"
             "The payment window reopens on Monday, December 21, 2026, at 10:00 AM, on a first-come, first-served basis, subject to seat availability. "
@@ -60,19 +63,18 @@ DEFAULT_DATA = {
 }
 
 # ============================================================
-# SMART TEMPLATE MATCHING (ENGLISH + ROMAN URDU)
+# STRICT DYNAMIC KEYWORD MATCHING (ENGLISH + ROMAN URDU)
 # ============================================================
 SMART_MATCH_RULES = {
     "quota": [
         "quota", "quta", "seat", "seats", "balloting", "ballot", "apply",
         "application", "new application", "register", "registration",
-        "remaining", "open", "closed", "short package", "long package",
-        "available", "vacancy", "slot", "slots",
+        "remaining", "short package", "long package", "available",
+        "vacancy", "slot", "slots",
     ],
     "flight": [
         "flight", "schedule", "fly", "airline", "departure", "ticket",
-        "date", "plane", "airport", "pia", "saudia", "boarding", "parwaz",
-        "jahaz",
+        "plane", "airport", "pia", "saudia", "boarding", "parwaz", "jahaz",
     ],
     "payment": [
         "payment", "pay", "psid", "challan", "fee", "installment", "bank",
@@ -81,17 +83,59 @@ SMART_MATCH_RULES = {
     ],
 }
 
+COMMON_SKIP_WORDS = {
+    "notice", "reply", "update", "template", "dear", "applicant",
+    "info", "general", "hajj", "pak", "govt", "portal", "app",
+}
+
+
+def extract_custom_keywords(tpl_body: str) -> list[str]:
+    """Reads an optional 'Keywords: word1, word2, phrase 3' line from a template."""
+    m = re.search(r"^\s*keywords?\s*:\s*(.+)$", tpl_body or "", re.I | re.M)
+    if not m:
+        return []
+    return [kw.strip().lower() for kw in m.group(1).split(",") if kw.strip()]
+
+
+def strip_keywords_line(tpl_body: str) -> str:
+    """Removes the 'Keywords: ...' line so pilgrims never see it."""
+    cleaned = re.sub(r"^\s*keywords?\s*:\s*.+\n?", "", tpl_body or "", flags=re.I | re.M)
+    return cleaned.strip()
+
+
+def split_keywords_and_body(tpl_body: str) -> tuple[str, str]:
+    """Splits a stored template into (keywords_csv, clean_reply_body) for the GUI."""
+    kws = extract_custom_keywords(tpl_body)
+    return ", ".join(kws), strip_keywords_line(tpl_body)
+
+
+def combine_keywords_and_body(keywords_csv: str, body: str) -> str:
+    """Packages keywords and reply text into a single string compatible with Google Sheets."""
+    clean_body = strip_keywords_line(body)
+    kws = [k.strip() for k in (keywords_csv or "").split(",") if k.strip()]
+    if kws:
+        return f"Keywords: {', '.join(kws)}\n{clean_body}"
+    return clean_body
+
+
+def _keyword_in_query(kw: str, query_lower: str) -> bool:
+    """Exact word/phrase boundary match so short keywords don't falsely match."""
+    return bool(re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", query_lower))
+
 
 def pick_best_template(
     query_text: str, templates_dict: dict, fallback_name: str
 ) -> tuple[str, str]:
     """
-    Reads the pilgrim's query and scores each template in templates_dict.
-    Returns (chosen_template_name, reason).
+    Strictly matches pilgrim query against:
+      1) Custom 'Keywords: ...' defined for any template (works for all new replies)
+      2) Built-in SMART_MATCH_RULES if the category name is in the template title
+      3) Meaningful words from the template's own title
+    Falls back to fallback_name if no keyword matches.
     """
     q = (query_text or "").lower()
     if not q or q == "(query text not found)":
-        return fallback_name, "no query text found -> used active template"
+        return fallback_name, "no query text found -> used fallback"
 
     best_name = None
     best_score = 0
@@ -99,37 +143,31 @@ def pick_best_template(
 
     for tpl_name, tpl_body in templates_dict.items():
         name_l = tpl_name.lower()
-        body_l = tpl_body.lower()
         score = 0
         hits = []
 
-        # 1) Check curated keyword rules matching this template's name
+        # 1) Custom keywords inside the template (highest priority)
+        for kw in extract_custom_keywords(tpl_body):
+            if _keyword_in_query(kw, q):
+                score += 5 if " " in kw else 4
+                hits.append(kw)
+
+        # 2) Built-in rules (only if template title matches the category)
         for group_key, keywords in SMART_MATCH_RULES.items():
             if group_key in name_l:
                 for kw in keywords:
-                    if re.search(rf"\b{re.escape(kw)}\b", q):
+                    if kw not in hits and _keyword_in_query(kw, q):
                         score += 3
                         hits.append(kw)
 
-        # 2) Also match meaningful words from the template's own title
+        # 3) Exact words from the template title (ignoring generic words)
         title_words = [
-            w
-            for w in re.findall(r"[a-z]{4,}", name_l)
-            if w not in ("notice", "reply", "update", "template", "dear", "applicant")
+            w for w in re.findall(r"[a-z]{4,}", name_l)
+            if w not in COMMON_SKIP_WORDS
         ]
         for w in title_words:
-            if w in q and w not in hits:
+            if w not in hits and _keyword_in_query(w, q):
                 score += 2
-                hits.append(w)
-
-        # 3) Light overlap check against the template body
-        body_words = set(re.findall(r"[a-z]{5,}", body_l)) - {
-            "applicant", "please", "checking", "portal", "further",
-            "updates", "through", "basis", "first",
-        }
-        for w in body_words:
-            if w in q and w not in hits:
-                score += 1
                 hits.append(w)
 
         if score > best_score:
@@ -140,7 +178,8 @@ def pick_best_template(
     if best_name and best_score >= 2:
         matched_str = ", ".join(best_hits[:4])
         return best_name, f"matched [{matched_str}]"
-    return fallback_name, "no clear match -> used active template"
+
+    return fallback_name, "no keyword match -> used fallback"
 
 
 # ============================================================
@@ -351,7 +390,8 @@ def extract_ticket_query(page) -> str:
 
 
 def personalize(text: str, name: str) -> str:
-    return text.replace("Dear Applicant", f"Dear {name}" if name else "Dear Applicant")
+    body = strip_keywords_line(text)
+    return body.replace("Dear Applicant", f"Dear {name}" if name else "Dear Applicant")
 
 
 def set_remarks(page, text: str):
@@ -399,8 +439,8 @@ class App:
         self.root.title(
             f"Hajj Auto-Responder v{APP_VERSION} — Developed By Imtiaz Khan IT Cell"
         )
-        self.root.geometry("900x710")
-        self.root.minsize(780, 590)
+        self.root.geometry("920x720")
+        self.root.minsize(780, 600)
 
         self.store = load_template_store()
         self.stop_event = threading.Event()
@@ -569,7 +609,7 @@ class App:
         self.smart_match_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             row1,
-            text="Smart-Match Template",
+            text="Smart-Match Keywords",
             variable=self.smart_match_var,
         ).pack(side="left", padx=4)
 
@@ -705,7 +745,7 @@ class App:
         right = ttk.LabelFrame(pane, text="Create / Edit Template (Shared with All Users)", padding=10)
         right.grid(row=0, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
-        right.rowconfigure(3, weight=1)
+        right.rowconfigure(5, weight=1)
 
         ttk.Label(right, text="Template Name:").grid(row=0, column=0, sticky="w")
         self.tpl_name_var = tk.StringVar()
@@ -715,13 +755,22 @@ class App:
 
         ttk.Label(
             right,
-            text='Reply Text (use "Dear Applicant" to auto-insert the pilgrim\'s name):',
+            text="Trigger Keywords (comma-separated, e.g. refund, iban, paisa wapis) — pilgrims never see these:",
         ).grid(row=2, column=0, sticky="w")
+        self.tpl_keywords_var = tk.StringVar()
+        ttk.Entry(right, textvariable=self.tpl_keywords_var, font=("Segoe UI", 10)).grid(
+            row=3, column=0, sticky="ew", pady=(2, 8)
+        )
+
+        ttk.Label(
+            right,
+            text='Reply Text (use "Dear Applicant" to auto-insert the pilgrim\'s name):',
+        ).grid(row=4, column=0, sticky="w")
         self.tpl_body_box = scrolledtext.ScrolledText(right, wrap="word", font=("Segoe UI", 10))
-        self.tpl_body_box.grid(row=3, column=0, sticky="nsew", pady=(2, 8))
+        self.tpl_body_box.grid(row=5, column=0, sticky="nsew", pady=(2, 8))
 
         rbtns = tk.Frame(right)
-        rbtns.grid(row=4, column=0, sticky="ew")
+        rbtns.grid(row=6, column=0, sticky="ew")
 
         tk.Button(
             rbtns,
@@ -782,6 +831,14 @@ class App:
         return lbl
 
     # ---------------- Template Management (Centralized) ----------------
+    def _load_template_into_editor(self, name: str):
+        kws_csv, clean_body = split_keywords_and_body(self.store["templates"][name])
+        self.tpl_name_var.set(name)
+        self.tpl_keywords_var.set(kws_csv)
+        self.tpl_body_box.delete("1.0", "end")
+        self.tpl_body_box.insert("1.0", clean_body)
+        self.editing_old_name = name
+
     def _refresh_template_ui(self):
         names = list(self.store["templates"].keys())
         self.active_tpl_combo["values"] = names
@@ -798,10 +855,7 @@ class App:
             ):
                 self.tpl_listbox.selection_clear(0, "end")
                 self.tpl_listbox.selection_set(idx)
-                self.tpl_name_var.set(name)
-                self.tpl_body_box.delete("1.0", "end")
-                self.tpl_body_box.insert("1.0", self.store["templates"][name])
-                self.editing_old_name = name
+                self._load_template_into_editor(name)
 
     def _selected_tpl_name(self):
         sel = self.tpl_listbox.curselection()
@@ -813,10 +867,7 @@ class App:
         name = self._selected_tpl_name()
         if not name or name not in self.store["templates"]:
             return
-        self.editing_old_name = name
-        self.tpl_name_var.set(name)
-        self.tpl_body_box.delete("1.0", "end")
-        self.tpl_body_box.insert("1.0", self.store["templates"][name])
+        self._load_template_into_editor(name)
 
     def _on_active_combo_change(self, _event=None):
         chosen = self.active_tpl_var.get()
@@ -834,18 +885,23 @@ class App:
         self.tpl_listbox.selection_clear(0, "end")
         self.editing_old_name = None
         self.tpl_name_var.set("New Template")
+        self.tpl_keywords_var.set("")
         self.tpl_body_box.delete("1.0", "end")
         self.tpl_body_box.insert("1.0", "Dear Applicant,\n\n")
 
     def _save_template(self, activate=False):
         name = self.tpl_name_var.get().strip()
-        body = self.tpl_body_box.get("1.0", "end").strip()
+        kws_csv = self.tpl_keywords_var.get().strip()
+        raw_body = self.tpl_body_box.get("1.0", "end").strip()
         if not name:
             messagebox.showwarning("Missing Name", "Please enter a template name.")
             return
-        if not body:
+        if not raw_body:
             messagebox.showwarning("Empty Reply", "Template text cannot be empty.")
             return
+
+        # Package keywords into the stored body so existing Google Sheet schema works unchanged
+        combined_body = combine_keywords_and_body(kws_csv, raw_body)
 
         old_name = self.editing_old_name or ""
         ok, msg, data = push_central_action(
@@ -853,7 +909,7 @@ class App:
                 "action": "save",
                 "old_name": old_name,
                 "name": name,
-                "body": body,
+                "body": combined_body,
                 "set_active": activate,
             }
         )
@@ -861,12 +917,12 @@ class App:
             self.store = data
             self.editing_old_name = name
             self._refresh_template_ui()
-            self.log(f"Saved '{name}' centrally for all users.")
+            self.log(f"Saved '{name}' centrally for all users (keywords: {kws_csv or 'title only'}).")
             messagebox.showinfo("Saved", f"'{name}' has been saved and shared with all users.")
         else:
             if old_name and old_name != name and old_name in self.store["templates"]:
                 del self.store["templates"][old_name]
-            self.store["templates"][name] = body
+            self.store["templates"][name] = combined_body
             if activate:
                 self.store["active_template"] = name
             self.editing_old_name = name
@@ -955,7 +1011,6 @@ class App:
             q_txt.insert("1.0", query_text)
             q_txt.configure(state="disabled")
 
-            # Pre-select the smart-matched template in manual review too
             suggested_name, reason = pick_best_template(
                 query_text, self.store["templates"], self.store["active_template"]
             )
