@@ -19,7 +19,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -399,13 +399,19 @@ class App:
         self.root.title(
             f"Hajj Auto-Responder v{APP_VERSION} — Developed By Imtiaz Khan IT Cell"
         )
-        self.root.geometry("880x700")
-        self.root.minsize(760, 580)
+        self.root.geometry("900x710")
+        self.root.minsize(780, 590)
 
         self.store = load_template_store()
         self.stop_event = threading.Event()
         self.login_event = threading.Event()
+        self.pause_event = threading.Event()  # set() = paused
         self.worker = None
+
+        # Thread-safe live timer values (updated immediately from GUI)
+        self._live_wait_s = 15
+        self._live_reply_delay_s = 1.0
+        self._live_date = ""
 
         self.pending = 0
         self.done = 0
@@ -430,6 +436,42 @@ class App:
         threading.Thread(target=self._startup_sync, daemon=True).start()
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ---------------- Live Timer Sync ----------------
+    def _on_live_timers_change(self, *_args):
+        try:
+            self._live_wait_s = max(1, int(self.wait_var.get()))
+        except Exception:
+            pass
+        try:
+            self._live_reply_delay_s = max(0.0, float(self.reply_delay_var.get()))
+        except Exception:
+            pass
+        self._live_date = self.date_var.get().strip()
+
+    def _responsive_sleep(self, get_target_seconds, allow_pause: bool = True) -> bool:
+        """
+        Sleeps up to get_target_seconds() while checking stop_event, pause_event,
+        and live timer changes every 0.2s. Returns False if stop_event was set.
+        """
+        elapsed = 0.0
+        step = 0.2
+        while not self.stop_event.is_set():
+            if allow_pause and self.pause_event.is_set():
+                time.sleep(step)
+                continue
+            target = max(0.0, float(get_target_seconds()))
+            if elapsed >= target:
+                return True
+            time.sleep(min(step, target - elapsed))
+            elapsed += step
+        return False
+
+    def _wait_while_paused(self) -> bool:
+        """Blocks smoothly while paused. Returns False if stop_event was set."""
+        while self.pause_event.is_set() and not self.stop_event.is_set():
+            time.sleep(0.2)
+        return not self.stop_event.is_set()
 
     def _startup_sync(self):
         ok, msg, data = fetch_central_templates()
@@ -490,7 +532,7 @@ class App:
     def _build_dashboard_tab(self):
         cfg = ttk.LabelFrame(
             self.tab_dash,
-            text="Settings (leave Date blank for ALL pending tickets)",
+            text="Settings & Live Speed Control (changes apply in real time)",
             padding=8,
         )
         cfg.pack(fill="x", padx=8, pady=(8, 4))
@@ -500,25 +542,36 @@ class App:
 
         ttk.Label(row1, text="Date (YYYY-MM-DD):").pack(side="left", padx=(0, 4))
         self.date_var = tk.StringVar(value="")
-        ttk.Entry(row1, textvariable=self.date_var, width=13).pack(side="left", padx=(0, 12))
+        self.date_var.trace_add("write", self._on_live_timers_change)
+        ttk.Entry(row1, textvariable=self.date_var, width=12).pack(side="left", padx=(0, 10))
 
-        ttk.Label(row1, text="Wait (s):").pack(side="left", padx=(0, 4))
-        self.wait_var = tk.IntVar(value=15)
-        ttk.Spinbox(row1, from_=5, to=300, textvariable=self.wait_var, width=5).pack(side="left", padx=(0, 12))
+        ttk.Label(row1, text="Queue Wait (s):").pack(side="left", padx=(0, 4))
+        self.wait_var = tk.StringVar(value="15")
+        self.wait_var.trace_add("write", self._on_live_timers_change)
+        ttk.Spinbox(row1, from_=1, to=300, textvariable=self.wait_var, width=5).pack(
+            side="left", padx=(0, 10)
+        )
+
+        ttk.Label(row1, text="Reply Delay (s):").pack(side="left", padx=(0, 4))
+        self.reply_delay_var = tk.StringVar(value="1.0")
+        self.reply_delay_var.trace_add("write", self._on_live_timers_change)
+        ttk.Spinbox(
+            row1, from_=0, to=120, increment=0.5, textvariable=self.reply_delay_var, width=5
+        ).pack(side="left", padx=(0, 12))
 
         self.auto_reply_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             row1,
-            text="Auto-Reply Mode (uncheck for manual review)",
+            text="Auto-Reply Mode",
             variable=self.auto_reply_var,
-        ).pack(side="left", padx=6)
+        ).pack(side="left", padx=4)
 
         self.smart_match_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             row1,
-            text="Smart-Match Template to Query",
+            text="Smart-Match Template",
             variable=self.smart_match_var,
-        ).pack(side="left", padx=6)
+        ).pack(side="left", padx=4)
 
         row2 = tk.Frame(cfg)
         row2.pack(fill="x")
@@ -526,7 +579,7 @@ class App:
         ttk.Label(row2, text="Fallback / Active Template:").pack(side="left", padx=(0, 6))
         self.active_tpl_var = tk.StringVar(value=self.store["active_template"])
         self.active_tpl_combo = ttk.Combobox(
-            row2, textvariable=self.active_tpl_var, state="readonly", width=30
+            row2, textvariable=self.active_tpl_var, state="readonly", width=28
         )
         self.active_tpl_combo.pack(side="left", padx=(0, 10))
         self.active_tpl_combo.bind("<<ComboboxSelected>>", self._on_active_combo_change)
@@ -541,7 +594,7 @@ class App:
             relief="flat",
             padx=12,
         )
-        self.start_btn.pack(side="left", padx=4)
+        self.start_btn.pack(side="left", padx=3)
 
         self.begin_btn = tk.Button(
             row2,
@@ -554,7 +607,20 @@ class App:
             padx=12,
             state="disabled",
         )
-        self.begin_btn.pack(side="left", padx=4)
+        self.begin_btn.pack(side="left", padx=3)
+
+        self.pause_btn = tk.Button(
+            row2,
+            text="Pause",
+            command=self.toggle_pause,
+            bg="#d97706",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=12,
+            state="disabled",
+        )
+        self.pause_btn.pack(side="left", padx=3)
 
         self.stop_btn = tk.Button(
             row2,
@@ -567,7 +633,7 @@ class App:
             padx=12,
             state="disabled",
         )
-        self.stop_btn.pack(side="left", padx=4)
+        self.stop_btn.pack(side="left", padx=3)
 
         # Stats Cards
         stats = tk.Frame(self.tab_dash, padx=8, pady=6)
@@ -995,10 +1061,13 @@ class App:
         self.root.after(0, _do)
 
     def start(self):
+        self._on_live_timers_change()
         self.stop_event.clear()
         self.login_event.clear()
+        self.pause_event.clear()
         self.start_btn.configure(state="disabled")
         self.begin_btn.configure(state="normal")
+        self.pause_btn.configure(state="disabled", text="Pause", bg="#d97706")
         self.stop_btn.configure(state="normal")
         self.badge.configure(text="LOGIN", bg="#f59e0b", fg="#0f172a")
         self.worker = threading.Thread(target=self.run_loop, daemon=True)
@@ -1007,23 +1076,36 @@ class App:
     def begin(self):
         self.login_event.set()
         self.begin_btn.configure(state="disabled")
+        self.pause_btn.configure(state="normal", text="Pause", bg="#d97706")
         self.badge.configure(text="RUNNING", bg="#22c55e", fg="#052e16")
+
+    def toggle_pause(self):
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.pause_btn.configure(text="Pause", bg="#d97706")
+            self.badge.configure(text="RUNNING", bg="#22c55e", fg="#052e16")
+            self.log("Resumed.")
+        else:
+            self.pause_event.set()
+            self.pause_btn.configure(text="Resume", bg="#059669")
+            self.badge.configure(text="PAUSED", bg="#f59e0b", fg="#0f172a")
+            self.log("Paused.")
 
     def stop(self):
         self.stop_event.set()
         self.login_event.set()
+        self.pause_event.clear()
+        self.pause_btn.configure(state="disabled")
         self.badge.configure(text="STOPPING", bg="#dc2626", fg="white")
 
     def on_close(self):
         self.stop_event.set()
         self.login_event.set()
+        self.pause_event.clear()
         self.root.destroy()
 
     # ---------------- Playwright Loop ----------------
     def run_loop(self):
-        target_date = self.date_var.get().strip()
-        wait_s = max(5, int(self.wait_var.get()))
-
         try:
             with sync_playwright() as p:
                 context = launch_browser_context(p, self.log)
@@ -1037,15 +1119,22 @@ class App:
                         return
                     time.sleep(0.3)
 
-                self.log(f"Started. Date filter: {target_date or 'ALL'}")
+                self.log(
+                    f"Started. Date filter: {self._live_date or 'ALL'} | "
+                    f"Queue Wait: {self._live_wait_s}s | Reply Delay: {self._live_reply_delay_s}s"
+                )
 
                 while not self.stop_event.is_set():
+                    if not self._wait_while_paused():
+                        break
+
                     try:
                         if "/tickets" not in page.url or "admin_remarks" in page.content():
                             page.goto(TICKETS_URL, timeout=30000)
 
                         page.wait_for_selector('input[name="date"]', state="visible", timeout=30000)
 
+                        target_date = self._live_date
                         if target_date:
                             page.locator('input[name="date"]').fill(target_date)
                         page.locator('select[name="status_id"]').select_option(label="Pending")
@@ -1062,12 +1151,15 @@ class App:
                         self.update_ui()
 
                         if not links:
-                            self.log(f"No pending tickets found. Waiting {wait_s}s...")
-                            for _ in range(wait_s):
-                                if self.stop_event.is_set():
-                                    break
-                                time.sleep(1)
+                            self.log(
+                                f"No pending tickets found. Waiting {self._live_wait_s}s (live adjustable)..."
+                            )
+                            if not self._responsive_sleep(lambda: self._live_wait_s):
+                                break
                             continue
+
+                        if not self._wait_while_paused():
+                            break
 
                         links[0].click()
                         page.wait_for_selector("#admin_remarks", timeout=30000)
@@ -1099,11 +1191,17 @@ class App:
                                 page.wait_for_selector("tbody.divide-y", timeout=30000)
                                 continue
 
+                        if not self._wait_while_paused():
+                            break
+
                         page.locator("#status_id").select_option(
                             label="Resolved (Terminal / Completed)"
                         )
                         set_remarks(page, reply_text)
-                        time.sleep(0.3)
+
+                        # Live-adjustable reply delay before submitting
+                        if not self._responsive_sleep(lambda: self._live_reply_delay_s):
+                            break
 
                         save_btn = page.locator(
                             'xpath=//button[contains(normalize-space(.), "Save & Notify Pilgrim")]'
@@ -1122,7 +1220,6 @@ class App:
                         self.log(
                             f"(#{self.done}) Replied to {name or 'Applicant'} | Query: {query_text[:80]}"
                         )
-                        time.sleep(1)
 
                     except Exception as e:
                         if self.stop_event.is_set():
@@ -1130,7 +1227,8 @@ class App:
                         self.errors += 1
                         self.update_ui()
                         self.log(f"ERROR: {e}")
-                        time.sleep(wait_s)
+                        if not self._responsive_sleep(lambda: self._live_wait_s):
+                            break
                         try:
                             page.goto(TICKETS_URL, timeout=30000)
                         except Exception:
@@ -1145,6 +1243,7 @@ class App:
                 lambda: (
                     self.start_btn.configure(state="normal"),
                     self.begin_btn.configure(state="disabled"),
+                    self.pause_btn.configure(state="disabled", text="Pause", bg="#d97706"),
                     self.stop_btn.configure(state="disabled"),
                     self.badge.configure(text="IDLE", bg="#cbd5e1", fg="#0f172a"),
                     self.log("Stopped."),
