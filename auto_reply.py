@@ -36,6 +36,7 @@ TICKETS_URL = "https://hajj.mora.gov.pk/admin/queries/tickets"
 
 CENTRAL_API_URL = "https://script.google.com/macros/s/AKfycbzC2uf5owP0as_fps_owkVrF2H8HAISL-e3MAPVV0e5b0Zua4Vi3g5kXfPrEgP5SI3E/exec"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/imtiazkhandco/hajj-auto-responder-config/main/version.json"
+GITHUB_SCRIPT_URL = "https://raw.githubusercontent.com/imtiazkhandco/hajj-auto-responder-config/main/auto_reply.py"
 CURRENT_USER = os.environ.get("USERNAME", "Operator")
 
 DEFAULT_DATA = {
@@ -184,7 +185,7 @@ def pick_best_template(
 
 
 # ============================================================
-# TEMPLATE STORAGE, CENTRAL SYNC & AUTO-UPDATER
+# TEMPLATE STORAGE, CENTRAL SYNC & IN-PLACE SCRIPT UPDATER
 # ============================================================
 def load_template_store() -> dict:
     if os.path.exists(TEMPLATES_FILE):
@@ -308,75 +309,53 @@ def check_for_app_update(timeout: int = 8) -> tuple[bool, str, str, str]:
 
 
 def download_and_install_update(
-    download_url: str,
+    _download_url: str,
     log_fn,
     on_done_callback,
 ):
     """
-    Downloads the new .exe directly if download_url ends with .exe (e.g., GitHub Release asset).
-    On Windows, replaces the running executable via a self-deleting batch script and restarts.
+    Updates the app in-place by downloading ONLY the latest auto_reply.py from GitHub
+    into auto_reply_cached.py and relaunching the same running EXE. No EXE download needed.
     """
     def _worker():
         try:
-            if not getattr(sys, "frozen", False) or not download_url.lower().endswith(".exe"):
-                log_fn("[Update] Opening download page in browser...")
-                webbrowser.open(download_url)
-                on_done_callback(False, "opened_browser")
-                return
-
-            current_exe = sys.executable
-            exe_dir = os.path.dirname(current_exe)
-            new_exe = os.path.join(exe_dir, "HajjAutoResponder_new.exe")
-            updater_bat = os.path.join(exe_dir, "_updater.bat")
-
-            log_fn("[Update] Downloading latest version... Please wait.")
+            url = f"{GITHUB_SCRIPT_URL}?t={int(time.time())}"
+            log_fn("[Update] Downloading latest auto_reply.py from GitHub...")
             if requests is not None:
-                with requests.get(
-                    download_url,
-                    stream=True,
-                    timeout=120,
-                    headers={"User-Agent": "HajjAutoResponder"},
-                    allow_redirects=True,
-                ) as r:
-                    r.raise_for_status()
-                    with open(new_exe, "wb") as f:
-                        for chunk in r.iter_content(chunk_size=65536):
-                            if chunk:
-                                f.write(chunk)
+                resp = requests.get(
+                    url,
+                    headers={"Cache-Control": "no-cache", "User-Agent": "HajjAutoResponder"},
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                code = resp.text
             else:
                 req = urllib.request.Request(
-                    download_url,
-                    headers={"User-Agent": "HajjAutoResponder"},
+                    url,
+                    headers={"Cache-Control": "no-cache", "User-Agent": "HajjAutoResponder"},
                 )
-                with urllib.request.urlopen(req, timeout=120) as resp, open(new_exe, "wb") as f:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    code = r.read().decode("utf-8")
 
-            if os.path.getsize(new_exe) < 100_000:
-                os.remove(new_exe)
-                raise RuntimeError("Downloaded file is too small or invalid.")
+            if not code or "class App" not in code:
+                raise RuntimeError("Downloaded script appears invalid.")
 
-            bat_content = (
-                "@echo off\n"
-                "timeout /t 2 /nobreak >nul\n"
-                f'move /y "{new_exe}" "{current_exe}" >nul\n'
-                f'start "" "{current_exe}"\n'
-                'del "%~f0"\n'
-            )
-            with open(updater_bat, "w", encoding="utf-8") as bf:
-                bf.write(bat_content)
+            # Save directly next to the running EXE
+            cache_file = os.path.join(APP_DIR, "auto_reply_cached.py")
+            with open(cache_file, "w", encoding="utf-8") as f:
+                f.write(code)
 
-            log_fn("[Update] Download complete! Restarting to apply update...")
-            subprocess.Popen(
-                ["cmd.exe", "/c", updater_bat],
-                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
-            )
+            log_fn("[Update] Script updated! Restarting the app now...")
+
+            # Relaunch the exact same EXE (or python script)
+            if getattr(sys, "frozen", False):
+                subprocess.Popen([sys.executable])
+            else:
+                subprocess.Popen([sys.executable, os.path.abspath(__file__)])
+
             on_done_callback(True, "restarting")
         except Exception as e:
-            log_fn(f"[Update] Auto-update failed: {e}")
+            log_fn(f"[Update] In-place update failed: {e}")
             on_done_callback(False, str(e))
 
     threading.Thread(target=_worker, daemon=True).start()
@@ -657,11 +636,8 @@ class App:
         ).pack(side="right")
 
         def _on_click_update():
-            if not url:
-                messagebox.showwarning("Missing URL", "No download URL found in version.json.", parent=win)
-                return
             update_btn.configure(state="disabled", text="Updating...")
-            status_lbl.configure(text="Downloading update... Please do not close the app.")
+            status_lbl.configure(text="Downloading latest script... Please do not close the app.")
 
             def _done(restarting: bool, info: str):
                 def _ui():
@@ -669,8 +645,6 @@ class App:
                         self.stop_event.set()
                         self.login_event.set()
                         self.root.destroy()
-                    elif info == "opened_browser":
-                        win.destroy()
                     else:
                         update_btn.configure(state="normal", text="Update & Restart Now")
                         status_lbl.configure(text=f"Failed: {info}", fg="#dc2626")
