@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -183,7 +184,7 @@ def pick_best_template(
 
 
 # ============================================================
-# TEMPLATE STORAGE, CENTRAL SYNC & UPDATE CHECK
+# TEMPLATE STORAGE, CENTRAL SYNC & AUTO-UPDATER
 # ============================================================
 def load_template_store() -> dict:
     if os.path.exists(TEMPLATES_FILE):
@@ -304,6 +305,81 @@ def check_for_app_update(timeout: int = 8) -> tuple[bool, str, str, str]:
     except Exception:
         pass
     return False, APP_VERSION, "", ""
+
+
+def download_and_install_update(
+    download_url: str,
+    log_fn,
+    on_done_callback,
+):
+    """
+    Downloads the new .exe directly if download_url ends with .exe (e.g., GitHub Release asset).
+    On Windows, replaces the running executable via a self-deleting batch script and restarts.
+    """
+    def _worker():
+        try:
+            if not getattr(sys, "frozen", False) or not download_url.lower().endswith(".exe"):
+                log_fn("[Update] Opening download page in browser...")
+                webbrowser.open(download_url)
+                on_done_callback(False, "opened_browser")
+                return
+
+            current_exe = sys.executable
+            exe_dir = os.path.dirname(current_exe)
+            new_exe = os.path.join(exe_dir, "HajjAutoResponder_new.exe")
+            updater_bat = os.path.join(exe_dir, "_updater.bat")
+
+            log_fn("[Update] Downloading latest version... Please wait.")
+            if requests is not None:
+                with requests.get(
+                    download_url,
+                    stream=True,
+                    timeout=120,
+                    headers={"User-Agent": "HajjAutoResponder"},
+                    allow_redirects=True,
+                ) as r:
+                    r.raise_for_status()
+                    with open(new_exe, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if chunk:
+                                f.write(chunk)
+            else:
+                req = urllib.request.Request(
+                    download_url,
+                    headers={"User-Agent": "HajjAutoResponder"},
+                )
+                with urllib.request.urlopen(req, timeout=120) as resp, open(new_exe, "wb") as f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+
+            if os.path.getsize(new_exe) < 100_000:
+                os.remove(new_exe)
+                raise RuntimeError("Downloaded file is too small or invalid.")
+
+            bat_content = (
+                "@echo off\n"
+                "timeout /t 2 /nobreak >nul\n"
+                f'move /y "{new_exe}" "{current_exe}" >nul\n'
+                f'start "" "{current_exe}"\n'
+                'del "%~f0"\n'
+            )
+            with open(updater_bat, "w", encoding="utf-8") as bf:
+                bf.write(bat_content)
+
+            log_fn("[Update] Download complete! Restarting to apply update...")
+            subprocess.Popen(
+                ["cmd.exe", "/c", updater_bat],
+                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+            )
+            on_done_callback(True, "restarting")
+        except Exception as e:
+            log_fn(f"[Update] Auto-update failed: {e}")
+            on_done_callback(False, str(e))
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def launch_browser_context(playwright, log_fn):
@@ -445,10 +521,9 @@ class App:
         self.store = load_template_store()
         self.stop_event = threading.Event()
         self.login_event = threading.Event()
-        self.pause_event = threading.Event()  # set() = paused
+        self.pause_event = threading.Event()
         self.worker = None
 
-        # Thread-safe live timer values (updated immediately from GUI)
         self._live_wait_s = 15
         self._live_reply_delay_s = 1.0
         self._live_date = ""
@@ -472,12 +547,10 @@ class App:
         self._build_templates_tab()
         self._refresh_template_ui()
 
-        # Auto-sync central templates and check for app updates in background
         threading.Thread(target=self._startup_sync, daemon=True).start()
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    # ---------------- Live Timer Sync ----------------
     def _on_live_timers_change(self, *_args):
         try:
             self._live_wait_s = max(1, int(self.wait_var.get()))
@@ -490,10 +563,6 @@ class App:
         self._live_date = self.date_var.get().strip()
 
     def _responsive_sleep(self, get_target_seconds, allow_pause: bool = True) -> bool:
-        """
-        Sleeps up to get_target_seconds() while checking stop_event, pause_event,
-        and live timer changes every 0.2s. Returns False if stop_event was set.
-        """
         elapsed = 0.0
         step = 0.2
         while not self.stop_event.is_set():
@@ -508,7 +577,6 @@ class App:
         return False
 
     def _wait_while_paused(self) -> bool:
-        """Blocks smoothly while paused. Returns False if stop_event was set."""
         while self.pause_event.is_set() and not self.stop_event.is_set():
             time.sleep(0.2)
         return not self.stop_event.is_set()
@@ -531,15 +599,86 @@ class App:
             self.root.after(0, lambda: self._show_update_prompt(latest, url, notes))
 
     def _show_update_prompt(self, latest: str, url: str, notes: str):
-        message = (
-            f"A new version (v{latest}) is available!\n"
-            f"You are currently running v{APP_VERSION}.\n\n"
-            f"What's new:\n{notes or 'Bug fixes and improvements.'}\n\n"
-            f"Open the download page now?"
+        win = tk.Toplevel(self.root)
+        win.title("Update Available")
+        win.geometry("460x260")
+        win.resizable(False, False)
+        win.grab_set()
+
+        tk.Label(
+            win,
+            text=f"New Version Available: v{latest}",
+            font=("Segoe UI", 12, "bold"),
+            fg="#0f172a",
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+
+        tk.Label(
+            win,
+            text=f"Current Version: v{APP_VERSION}",
+            font=("Segoe UI", 9),
+            fg="#64748b",
+        ).pack(anchor="w", padx=16)
+
+        notes_box = scrolledtext.ScrolledText(
+            win, height=5, wrap="word", font=("Segoe UI", 9), bg="#f8fafc"
         )
-        if messagebox.askyesno("Update Available", message):
-            if url:
-                webbrowser.open(url)
+        notes_box.pack(fill="both", expand=True, padx=16, pady=10)
+        notes_box.insert("1.0", notes or "Bug fixes and improvements.")
+        notes_box.configure(state="disabled")
+
+        status_lbl = tk.Label(win, text="", font=("Segoe UI", 8, "bold"), fg="#2563eb")
+        status_lbl.pack(anchor="w", padx=16, pady=(0, 4))
+
+        btns = tk.Frame(win)
+        btns.pack(fill="x", padx=16, pady=(0, 12))
+
+        update_btn = tk.Button(
+            btns,
+            text="Update & Restart Now",
+            bg="#059669",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=14,
+            pady=5,
+        )
+        update_btn.pack(side="left")
+
+        tk.Button(
+            btns,
+            text="Later",
+            command=win.destroy,
+            bg="#cbd5e1",
+            fg="#0f172a",
+            font=("Segoe UI", 9),
+            relief="flat",
+            padx=12,
+            pady=5,
+        ).pack(side="right")
+
+        def _on_click_update():
+            if not url:
+                messagebox.showwarning("Missing URL", "No download URL found in version.json.", parent=win)
+                return
+            update_btn.configure(state="disabled", text="Updating...")
+            status_lbl.configure(text="Downloading update... Please do not close the app.")
+
+            def _done(restarting: bool, info: str):
+                def _ui():
+                    if restarting:
+                        self.stop_event.set()
+                        self.login_event.set()
+                        self.root.destroy()
+                    elif info == "opened_browser":
+                        win.destroy()
+                    else:
+                        update_btn.configure(state="normal", text="Update & Restart Now")
+                        status_lbl.configure(text=f"Failed: {info}", fg="#dc2626")
+                self.root.after(0, _ui)
+
+            download_and_install_update(url, self.log, _done)
+
+        update_btn.configure(command=_on_click_update)
 
     def _build_header(self):
         top = tk.Frame(self.root, bg="#0f172a", padx=14, pady=10)
@@ -675,7 +814,6 @@ class App:
         )
         self.stop_btn.pack(side="left", padx=3)
 
-        # Stats Cards
         stats = tk.Frame(self.tab_dash, padx=8, pady=6)
         stats.pack(fill="x")
         stats.columnconfigure((0, 1, 2, 3), weight=1)
@@ -684,7 +822,6 @@ class App:
         self.lbl_skipped = self._card(stats, 2, "SKIPPED", "0", "#c2410c", "#fff7ed")
         self.lbl_err = self._card(stats, 3, "ERRORS", "0", "#b91c1c", "#fef2f2")
 
-        # Last Ticket Query & Answer
         qa = ttk.LabelFrame(self.tab_dash, text="Last Replied Ticket", padding=8)
         qa.pack(fill="x", padx=8, pady=(0, 6))
         qa.columnconfigure((0, 1), weight=1)
@@ -707,7 +844,6 @@ class App:
         )
         self.a_box.grid(row=2, column=1, sticky="nsew", padx=(4, 0))
 
-        # Log
         logf = ttk.LabelFrame(self.tab_dash, text="Live Log", padding=6)
         logf.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.log_box = scrolledtext.ScrolledText(
@@ -830,7 +966,6 @@ class App:
         lbl.pack()
         return lbl
 
-    # ---------------- Template Management (Centralized) ----------------
     def _load_template_into_editor(self, name: str):
         kws_csv, clean_body = split_keywords_and_body(self.store["templates"][name])
         self.tpl_name_var.set(name)
@@ -900,7 +1035,6 @@ class App:
             messagebox.showwarning("Empty Reply", "Template text cannot be empty.")
             return
 
-        # Package keywords into the stored body so existing Google Sheet schema works unchanged
         combined_body = combine_keywords_and_body(kws_csv, raw_body)
 
         old_name = self.editing_old_name or ""
@@ -986,7 +1120,6 @@ class App:
         else:
             messagebox.showinfo("Up to Date", f"You are running the latest version (v{APP_VERSION}).")
 
-    # ---------------- Manual Review Popup ----------------
     def prompt_manual_review(self, pilgrim_name: str, query_text: str):
         result = {"action": "skip", "reply": ""}
         done_evt = threading.Event()
@@ -1082,7 +1215,6 @@ class App:
             return "stop", ""
         return result["action"], result["reply"]
 
-    # ---------------- Logging & Status ----------------
     def log(self, msg: str):
         ts = datetime.now().strftime("%H:%M:%S")
         self.root.after(0, lambda: self._append_log(f"[{ts}] {msg}\n"))
@@ -1159,7 +1291,6 @@ class App:
         self.pause_event.clear()
         self.root.destroy()
 
-    # ---------------- Playwright Loop ----------------
     def run_loop(self):
         try:
             with sync_playwright() as p:
@@ -1254,7 +1385,6 @@ class App:
                         )
                         set_remarks(page, reply_text)
 
-                        # Live-adjustable reply delay before submitting
                         if not self._responsive_sleep(lambda: self._live_reply_delay_s):
                             break
 
