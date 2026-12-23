@@ -1,5 +1,5 @@
 {
-  "version": "1.5",
+  "version": "1.6",
   "download_url": "https://github.com/imtiazkhandco/hajj-auto-responder-config/releases/download/v1.2/HajjAutoResponder.exe",
   "notes": "Loader EXE enabled. Future updates to auto_reply.py pull automatically from GitHub."
 }
