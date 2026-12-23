@@ -20,7 +20,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.2"
+APP_VERSION = "1.4"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -38,6 +38,17 @@ CENTRAL_API_URL = "https://script.google.com/macros/s/AKfycbzDLQTzoN5Mb_fik7lkOQ
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/imtiazkhandco/hajj-auto-responder-config/main/version.json"
 GITHUB_SCRIPT_URL = "https://raw.githubusercontent.com/imtiazkhandco/hajj-auto-responder-config/main/auto_reply.py"
 CURRENT_USER = os.environ.get("USERNAME", "Operator")
+
+TICKET_CATEGORIES = [
+    "All Categories",
+    "Pre-Registration",
+    "Mobile App",
+    "General Inquiry",
+    "Payment Inquiry",
+    "Package Change",
+    "Room Category",
+    "Flight Schedule",
+]
 
 DEFAULT_DATA = {
     "active_template": "Quota Completed Notice",
@@ -92,7 +103,6 @@ COMMON_SKIP_WORDS = {
 
 
 def extract_custom_keywords(tpl_body: str) -> list[str]:
-    """Reads an optional 'Keywords: word1, word2, phrase 3' line from a template."""
     m = re.search(r"^\s*keywords?\s*:\s*(.+)$", tpl_body or "", re.I | re.M)
     if not m:
         return []
@@ -100,19 +110,16 @@ def extract_custom_keywords(tpl_body: str) -> list[str]:
 
 
 def strip_keywords_line(tpl_body: str) -> str:
-    """Removes the 'Keywords: ...' line so pilgrims never see it."""
     cleaned = re.sub(r"^\s*keywords?\s*:\s*.+\n?", "", tpl_body or "", flags=re.I | re.M)
     return cleaned.strip()
 
 
 def split_keywords_and_body(tpl_body: str) -> tuple[str, str]:
-    """Splits a stored template into (keywords_csv, clean_reply_body) for the GUI."""
     kws = extract_custom_keywords(tpl_body)
     return ", ".join(kws), strip_keywords_line(tpl_body)
 
 
 def combine_keywords_and_body(keywords_csv: str, body: str) -> str:
-    """Packages keywords and reply text into a single string compatible with Google Sheets."""
     clean_body = strip_keywords_line(body)
     kws = [k.strip() for k in (keywords_csv or "").split(",") if k.strip()]
     if kws:
@@ -121,20 +128,12 @@ def combine_keywords_and_body(keywords_csv: str, body: str) -> str:
 
 
 def _keyword_in_query(kw: str, query_lower: str) -> bool:
-    """Exact word/phrase boundary match so short keywords don't falsely match."""
     return bool(re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", query_lower))
 
 
 def pick_best_template(
     query_text: str, templates_dict: dict, fallback_name: str
 ) -> tuple[str, str]:
-    """
-    Strictly matches pilgrim query against:
-      1) Custom 'Keywords: ...' defined for any template (works for all new replies)
-      2) Built-in SMART_MATCH_RULES if the category name is in the template title
-      3) Meaningful words from the template's own title
-    Falls back to fallback_name if no keyword matches.
-    """
     q = (query_text or "").lower()
     if not q or q == "(query text not found)":
         return fallback_name, "no query text found -> used fallback"
@@ -148,13 +147,11 @@ def pick_best_template(
         score = 0
         hits = []
 
-        # 1) Custom keywords inside the template (highest priority)
         for kw in extract_custom_keywords(tpl_body):
             if _keyword_in_query(kw, q):
                 score += 5 if " " in kw else 4
                 hits.append(kw)
 
-        # 2) Built-in rules (only if template title matches the category)
         for group_key, keywords in SMART_MATCH_RULES.items():
             if group_key in name_l:
                 for kw in keywords:
@@ -162,7 +159,6 @@ def pick_best_template(
                         score += 3
                         hits.append(kw)
 
-        # 3) Exact words from the template title (ignoring generic words)
         title_words = [
             w for w in re.findall(r"[a-z]{4,}", name_l)
             if w not in COMMON_SKIP_WORDS
@@ -211,7 +207,6 @@ def save_template_store(data: dict):
 
 
 def fetch_central_templates(timeout: int = 12) -> tuple[bool, str, dict | None]:
-    """Downloads latest templates from the centralized Google Sheet."""
     try:
         url = f"{CENTRAL_API_URL}?t={int(time.time())}"
         if requests is not None:
@@ -242,7 +237,6 @@ def fetch_central_templates(timeout: int = 12) -> tuple[bool, str, dict | None]:
 
 
 def push_central_action(payload: dict, timeout: int = 15) -> tuple[bool, str, dict | None]:
-    """Saves, deletes, or sets active template on the centralized Google Sheet."""
     try:
         payload["user"] = CURRENT_USER
         if requests is not None:
@@ -279,7 +273,6 @@ def _parse_version(v: str) -> tuple[int, ...]:
 
 
 def check_for_app_update(timeout: int = 8) -> tuple[bool, str, str, str]:
-    """Returns (has_update, latest_version, download_url, notes)."""
     try:
         cache_bust = f"{GITHUB_VERSION_URL}?t={int(time.time())}"
         if requests is not None:
@@ -308,15 +301,7 @@ def check_for_app_update(timeout: int = 8) -> tuple[bool, str, str, str]:
     return False, APP_VERSION, "", ""
 
 
-def download_and_install_update(
-    _download_url: str,
-    log_fn,
-    on_done_callback,
-):
-    """
-    Updates the app in-place by downloading ONLY the latest auto_reply.py from GitHub
-    into auto_reply_cached.py and relaunching the same running EXE. No EXE download needed.
-    """
+def download_and_install_update(_download_url: str, log_fn, on_done_callback):
     def _worker():
         try:
             url = f"{GITHUB_SCRIPT_URL}?t={int(time.time())}"
@@ -340,19 +325,15 @@ def download_and_install_update(
             if not code or "class App" not in code:
                 raise RuntimeError("Downloaded script appears invalid.")
 
-            # Save directly next to the running EXE
             cache_file = os.path.join(APP_DIR, "auto_reply_cached.py")
             with open(cache_file, "w", encoding="utf-8") as f:
                 f.write(code)
 
             log_fn("[Update] Script updated! Restarting the app now...")
-
-            # Relaunch the exact same EXE (or python script)
             if getattr(sys, "frozen", False):
                 subprocess.Popen([sys.executable])
             else:
                 subprocess.Popen([sys.executable, os.path.abspath(__file__)])
-
             on_done_callback(True, "restarting")
         except Exception as e:
             log_fn(f"[Update] In-place update failed: {e}")
@@ -362,7 +343,6 @@ def download_and_install_update(
 
 
 def launch_browser_context(playwright, log_fn):
-    """Tries Playwright Chromium first, then falls back to installed Chrome or Edge."""
     attempts = [
         ("Playwright Chromium", {}),
         ("Google Chrome", {"channel": "chrome"}),
@@ -384,7 +364,7 @@ def launch_browser_context(playwright, log_fn):
 
 
 # ============================================================
-# PLAYWRIGHT HELPERS
+# PLAYWRIGHT HELPERS: CATEGORY FILTER, TICKET DETAILS & GROUP SCRAPER
 # ============================================================
 def extract_total_pending(page, fallback: int) -> int:
     try:
@@ -397,23 +377,267 @@ def extract_total_pending(page, fallback: int) -> int:
     return fallback
 
 
-def extract_pilgrim_name(page) -> str:
+def apply_category_filter(page, category_label: str, log_fn) -> bool:
+    """
+    Selects the chosen Category in the portal's filter bar by matching option text
+    (case-insensitive, trimmed) and dispatching change/input events.
+    """
     try:
-        blocks = page.locator(
-            'xpath=//*[contains(normalize-space(.), "Pilgrim Details")]'
-        ).all_inner_texts()
-        source = re.sub(r"\s+", " ", max(blocks, key=len) if blocks else "").strip()
-        m = re.search(
-            r"Email\s*:?\s*([^(@]+?)\s*\(\s*[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\s*\)",
-            source,
-            re.I,
-        ) or re.search(r"\bName\s*:?\s*(.+?)\s+Email\b", source, re.I)
-        if m:
-            name = re.sub(r"^&+\s*", "", m.group(1)).strip()
-            return "" if name in ("&", "and") else name
+        applied = page.evaluate(
+            """(targetLabel) => {
+                const want = (targetLabel || '').trim().toLowerCase();
+                const selects = Array.from(document.querySelectorAll('select'));
+                for (const sel of selects) {
+                    const opts = Array.from(sel.options || []);
+                    const hasAll = opts.some(o => o.text.trim().toLowerCase() === 'all categories');
+                    const isCatName = /cat/i.test(sel.name || '') || /cat/i.test(sel.id || '');
+                    if (!hasAll && !isCatName) continue;
+
+                    const match = opts.find(o => o.text.trim().toLowerCase() === want);
+                    if (match) {
+                        sel.value = match.value;
+                        sel.dispatchEvent(new Event('change', { bubbles: true }));
+                        sel.dispatchEvent(new Event('input', { bubbles: true }));
+                        return true;
+                    }
+                }
+                return false;
+            }""",
+            category_label,
+        )
+        if applied:
+            log_fn(f"Category filter set to: {category_label}")
+        else:
+            log_fn(f"Warning: Category dropdown option '{category_label}' not found.")
+        return bool(applied)
+    except Exception as e:
+        log_fn(f"Category filter error: {e}")
+        return False
+
+
+def get_matching_category_links(page, target_category: str) -> list:
+    """
+    Returns Process links strictly for rows matching target_category.
+    If target_category is 'All Categories', returns all Process links on the page.
+    """
+    want = (target_category or "All Categories").strip().lower()
+    rows = page.locator('xpath=//tbody[contains(@class,"divide-y")]//tr').all()
+    matched = []
+    for row in rows:
+        try:
+            link = row.locator('xpath=.//a[normalize-space(.)="Process"]')
+            if link.count() == 0:
+                continue
+            if want == "all categories":
+                matched.append(link.first)
+                continue
+            row_text = re.sub(r"\s+", " ", (row.inner_text() or "")).strip().lower()
+            if want in row_text:
+                matched.append(link.first)
+        except Exception:
+            continue
+    return matched
+
+
+def extract_ticket_details(page) -> dict:
+    """
+    Extracts Ticket #, Category, Date Submitted, Name, Email, Mobile Number,
+    and Linked Group ID/URL using DOM traversal + flexible regex fallbacks.
+    """
+    details = {
+        "ticket_no": "",
+        "category": "",
+        "date_submitted": "",
+        "name": "",
+        "email": "",
+        "phone": "",
+        "group_id": "",
+        "group_url": "",
+        "group_size": "",
+        "group_members": "",
+    }
+    try:
+        raw = page.evaluate(
+            """() => {
+                const text = (document.body.innerText || '').replace(/\\r/g, '');
+                const out = {
+                    ticket_no: '',
+                    category: '',
+                    date_submitted: '',
+                    name: '',
+                    email: '',
+                    phone: '',
+                    group_id: '',
+                    group_url: ''
+                };
+
+                const findByLabel = (labelRegex) => {
+                    const els = Array.from(document.querySelectorAll('div, span, p, th, td, label, dt, h3, h4, h5, h6'));
+                    for (const el of els) {
+                        if (el.children.length > 0) continue;
+                        const t = (el.innerText || '').trim();
+                        if (!labelRegex.test(t)) continue;
+                        if (el.nextElementSibling) {
+                            const nxt = (el.nextElementSibling.innerText || '').trim();
+                            if (nxt) return nxt;
+                        }
+                        const p = el.parentElement;
+                        if (p && p.children.length >= 2) {
+                            const idx = Array.from(p.children).indexOf(el);
+                            if (idx >= 0 && idx + 1 < p.children.length) {
+                                const nxt = (p.children[idx + 1].innerText || '').trim();
+                                if (nxt) return nxt;
+                            }
+                        }
+                    }
+                    return '';
+                };
+
+                const tkt = text.match(/\\b(TKT-\\d{4}-\\d+)\\b/i);
+                if (tkt) out.ticket_no = tkt[1];
+
+                out.category = findByLabel(/^category\\s*:?$/i);
+                out.date_submitted = findByLabel(/^date\\s*submitted\\s*:?$/i);
+
+                const nameEmail = findByLabel(/^name\\s*&\\s*email\\s*:?$/i);
+                if (nameEmail) {
+                    const m = nameEmail.match(/^([^(]+?)\\s*\\(\\s*([^\\s)]+@[^\\s)]+)\\s*\\)/);
+                    if (m) {
+                        out.name = m[1].trim();
+                        out.email = m[2].trim();
+                    } else {
+                        out.name = nameEmail.split('\\n')[0].trim();
+                    }
+                }
+
+                if (!out.email) {
+                    const em = text.match(/\\b([A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,})\\b/i);
+                    if (em) out.email = em[1];
+                }
+                if (!out.name) {
+                    const nm = findByLabel(/^name\\s*:?$/i);
+                    if (nm) out.name = nm;
+                }
+
+                out.phone = findByLabel(/^(mobile\\s*number|mobile|phone\\s*number|phone)\\s*:?$/i);
+                if (!out.phone) {
+                    const ph = text.match(/(\\+?92[\\s\\-]?3\\d{2}[\\s\\-]?\\d{7}|03\\d{2}[\\s\\-]?\\d{7})/);
+                    if (ph) out.phone = ph[1].trim();
+                }
+
+                const grpLink = document.querySelector('a[href*="/banks/applications/"]');
+                if (grpLink) {
+                    out.group_id = (grpLink.innerText || '').replace(/\\s+/g, ' ').trim();
+                    out.group_url = grpLink.href || grpLink.getAttribute('href') || '';
+                } else {
+                    const gm = text.match(/\\b(HAJJ-\\d{4}-\\d+(?:\\s*\\([^)]+\\))?)\\b/i);
+                    if (gm) out.group_id = gm[1].trim();
+                }
+
+                return out;
+            }"""
+        )
+        for k in ("ticket_no", "category", "date_submitted", "name", "email", "phone", "group_id", "group_url"):
+            details[k] = (raw.get(k) or "").strip()
     except Exception:
         pass
-    return ""
+    return details
+
+
+def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[str, str]:
+    """
+    Opens the Linked Group URL in a background tab, extracts the actual Group Size
+    and Applicant Names ONLY (no CNICs or Nominee CNICs), then closes the tab.
+    """
+    if not group_url:
+        return "N/A", "No linked group URL found on this ticket."
+
+    bg_page = None
+    try:
+        bg_page = context.new_page()
+        bg_page.goto(group_url, wait_until="domcontentloaded", timeout=30000)
+        bg_page.wait_for_timeout(1500)
+
+        data = bg_page.evaluate(
+            """() => {
+                const bodyText = document.body.innerText || '';
+                const lines = bodyText.split('\\n').map(l => l.trim()).filter(Boolean);
+                const names = [];
+                const seen = new Set();
+
+                const isJunk = (s) => {
+                    if (!s || s.length < 3 || s.length > 60) return true;
+                    if (/\\d/.test(s)) return true;
+                    if (/^(cnic|nominee|applicant|member|active|inactive|group|leader|gender|male|female|name|full name|father|husband|date|dob|status|action|cnic number|passport|mobile|phone|email|address|relation|blood)$/i.test(s)) return true;
+                    if (/(cnic|nominee|passport|information|details|verified|fetched|payment|challan|psid|urdu|sindhi|punjabi|pashto|balochi)/i.test(s)) return true;
+                    return false;
+                };
+
+                let inMembers = false;
+                for (let i = 0; i < lines.length; i++) {
+                    const l = lines[i];
+
+                    if (/member\\s+information/i.test(l)) {
+                        inMembers = true;
+                        continue;
+                    }
+                    if (!inMembers) continue;
+
+                    if (/^(active|member|group leader)$/i.test(l) && i > 0) {
+                        let cand = lines[i - 1]
+                            .replace(/\\b(ACTIVE|MEMBER|GROUP LEADER|GENDER|MALE|FEMALE)\\b/gi, '')
+                            .trim();
+                        if (!isJunk(cand) && !seen.has(cand.toLowerCase())) {
+                            seen.add(cand.toLowerCase());
+                            names.push(cand);
+                            continue;
+                        }
+                    }
+
+                    if (/^(full\\s*name|applicant\\s*name|name)$/i.test(l) && i + 1 < lines.length) {
+                        const prevContext = lines.slice(Math.max(0, i - 3), i).join(' ');
+                        if (/nominee|next of kin|emergency/i.test(prevContext)) continue;
+
+                        const cand = lines[i + 1].trim();
+                        if (!isJunk(cand) && !seen.has(cand.toLowerCase())) {
+                            seen.add(cand.toLowerCase());
+                            names.push(cand);
+                        }
+                    }
+                }
+
+                let groupSize = names.length;
+                const sizeMatch = bodyText.match(/NO\\.\\s*OF\\s*APPLICANTS[^\\d]*(\\d+)/i);
+                if (sizeMatch) {
+                    const parsed = parseInt(sizeMatch[1], 10);
+                    if (parsed > 0) groupSize = parsed;
+                }
+
+                return { groupSize, names };
+            }"""
+        )
+
+        size = int(data.get("groupSize", 0))
+        names = data.get("names", [])
+
+        if not names and size == 0:
+            return "Unknown", "Group page loaded, but applicant names could not be parsed."
+
+        size_str = f"{size} Member{'s' if size != 1 else ''}"
+        if names:
+            lines_out = [f"{idx}. {nm}" for idx, nm in enumerate(names, start=1)]
+            return size_str, "\n".join(lines_out)
+
+        return size_str, f"Total in group: {size_str}"
+    except Exception as e:
+        log_fn(f"Group info fetch error: {e}")
+        return "Error", f"Could not load group page: {e}"
+    finally:
+        if bg_page is not None:
+            try:
+                bg_page.close()
+            except Exception:
+                pass
 
 
 def extract_ticket_query(page) -> str:
@@ -494,8 +718,8 @@ class App:
         self.root.title(
             f"Hajj Auto-Responder v{APP_VERSION} — Developed By Imtiaz Khan IT Cell"
         )
-        self.root.geometry("920x720")
-        self.root.minsize(780, 600)
+        self.root.geometry("980x820")
+        self.root.minsize(840, 680)
 
         self.store = load_template_store()
         self.stop_event = threading.Event()
@@ -506,6 +730,7 @@ class App:
         self._live_wait_s = 15
         self._live_reply_delay_s = 1.0
         self._live_date = ""
+        self._live_category = "All Categories"
 
         self.pending = 0
         self.done = 0
@@ -530,6 +755,14 @@ class App:
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
+    def _copy_to_clipboard(self, value: str, label: str = ""):
+        if not value:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+        if label:
+            self.log(f"Copied {label}: {value}")
+
     def _on_live_timers_change(self, *_args):
         try:
             self._live_wait_s = max(1, int(self.wait_var.get()))
@@ -540,6 +773,8 @@ class App:
         except Exception:
             pass
         self._live_date = self.date_var.get().strip()
+        if hasattr(self, "cat_var"):
+            self._live_category = self.cat_var.get().strip() or "All Categories"
 
     def _responsive_sleep(self, get_target_seconds, allow_pause: bool = True) -> bool:
         elapsed = 0.0
@@ -682,10 +917,41 @@ class App:
         )
         self.badge.pack(side="right")
 
+    def _make_copyable_field(self, parent, row, col, label_text: str, width: int = 24):
+        f = tk.Frame(parent)
+        f.grid(row=row, column=col, sticky="ew", padx=(0, 8), pady=2)
+        f.columnconfigure(1, weight=1)
+        tk.Label(f, text=label_text, font=("Segoe UI", 8, "bold"), fg="#475569", width=11, anchor="w").grid(
+            row=0, column=0, sticky="w"
+        )
+        var = tk.StringVar(value="")
+        ent = tk.Entry(
+            f,
+            textvariable=var,
+            state="readonly",
+            readonlybackground="#f8fafc",
+            fg="#0f172a",
+            font=("Segoe UI", 9),
+            width=width,
+        )
+        ent.grid(row=0, column=1, sticky="ew", padx=(0, 3))
+        tk.Button(
+            f,
+            text="Copy",
+            command=lambda v=var, lbl=label_text: self._copy_to_clipboard(v.get(), lbl),
+            font=("Segoe UI", 7),
+            bg="#e2e8f0",
+            fg="#0f172a",
+            relief="flat",
+            padx=5,
+            pady=1,
+        ).grid(row=0, column=2)
+        return var
+
     def _build_dashboard_tab(self):
         cfg = ttk.LabelFrame(
             self.tab_dash,
-            text="Settings & Live Speed Control (changes apply in real time)",
+            text="Settings, Category Filter & Live Speed Control (changes apply in real time)",
             padding=8,
         )
         cfg.pack(fill="x", padx=8, pady=(8, 4))
@@ -693,38 +959,42 @@ class App:
         row1 = tk.Frame(cfg)
         row1.pack(fill="x", pady=(0, 6))
 
-        ttk.Label(row1, text="Date (YYYY-MM-DD):").pack(side="left", padx=(0, 4))
+        ttk.Label(row1, text="Category:").pack(side="left", padx=(0, 4))
+        self.cat_var = tk.StringVar(value="All Categories")
+        self.cat_combo = ttk.Combobox(
+            row1, textvariable=self.cat_var, values=TICKET_CATEGORIES, state="readonly", width=17
+        )
+        self.cat_combo.pack(side="left", padx=(0, 10))
+        self.cat_combo.bind("<<ComboboxSelected>>", self._on_live_timers_change)
+
+        ttk.Label(row1, text="Date:").pack(side="left", padx=(0, 4))
         self.date_var = tk.StringVar(value="")
         self.date_var.trace_add("write", self._on_live_timers_change)
-        ttk.Entry(row1, textvariable=self.date_var, width=12).pack(side="left", padx=(0, 10))
+        ttk.Entry(row1, textvariable=self.date_var, width=11).pack(side="left", padx=(0, 10))
 
-        ttk.Label(row1, text="Queue Wait (s):").pack(side="left", padx=(0, 4))
+        ttk.Label(row1, text="Wait (s):").pack(side="left", padx=(0, 4))
         self.wait_var = tk.StringVar(value="15")
         self.wait_var.trace_add("write", self._on_live_timers_change)
-        ttk.Spinbox(row1, from_=1, to=300, textvariable=self.wait_var, width=5).pack(
+        ttk.Spinbox(row1, from_=1, to=300, textvariable=self.wait_var, width=4).pack(
             side="left", padx=(0, 10)
         )
 
-        ttk.Label(row1, text="Reply Delay (s):").pack(side="left", padx=(0, 4))
+        ttk.Label(row1, text="Delay (s):").pack(side="left", padx=(0, 4))
         self.reply_delay_var = tk.StringVar(value="1.0")
         self.reply_delay_var.trace_add("write", self._on_live_timers_change)
         ttk.Spinbox(
-            row1, from_=0, to=120, increment=0.5, textvariable=self.reply_delay_var, width=5
-        ).pack(side="left", padx=(0, 12))
+            row1, from_=0, to=120, increment=0.5, textvariable=self.reply_delay_var, width=4
+        ).pack(side="left", padx=(0, 10))
 
         self.auto_reply_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            row1,
-            text="Auto-Reply Mode",
-            variable=self.auto_reply_var,
-        ).pack(side="left", padx=4)
+        ttk.Checkbutton(row1, text="Auto-Reply", variable=self.auto_reply_var).pack(
+            side="left", padx=4
+        )
 
         self.smart_match_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            row1,
-            text="Smart-Match Keywords",
-            variable=self.smart_match_var,
-        ).pack(side="left", padx=4)
+        ttk.Checkbutton(row1, text="Smart-Match", variable=self.smart_match_var).pack(
+            side="left", padx=4
+        )
 
         row2 = tk.Frame(cfg)
         row2.pack(fill="x")
@@ -732,63 +1002,37 @@ class App:
         ttk.Label(row2, text="Fallback / Active Template:").pack(side="left", padx=(0, 6))
         self.active_tpl_var = tk.StringVar(value=self.store["active_template"])
         self.active_tpl_combo = ttk.Combobox(
-            row2, textvariable=self.active_tpl_var, state="readonly", width=28
+            row2, textvariable=self.active_tpl_var, state="readonly", width=26
         )
         self.active_tpl_combo.pack(side="left", padx=(0, 10))
         self.active_tpl_combo.bind("<<ComboboxSelected>>", self._on_active_combo_change)
 
+        self.fetch_group_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            row2, text="Fetch Group Details", variable=self.fetch_group_var
+        ).pack(side="left", padx=(0, 10))
+
         self.start_btn = tk.Button(
-            row2,
-            text="Start",
-            command=self.start,
-            bg="#059669",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=12,
+            row2, text="Start", command=self.start, bg="#059669", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=12
         )
         self.start_btn.pack(side="left", padx=3)
 
         self.begin_btn = tk.Button(
-            row2,
-            text="Logged In (Go)",
-            command=self.begin,
-            bg="#2563eb",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=12,
-            state="disabled",
+            row2, text="Logged In (Go)", command=self.begin, bg="#2563eb", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, state="disabled"
         )
         self.begin_btn.pack(side="left", padx=3)
 
         self.pause_btn = tk.Button(
-            row2,
-            text="Pause",
-            command=self.toggle_pause,
-            bg="#d97706",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=12,
-            state="disabled",
+            row2, text="Pause", command=self.toggle_pause, bg="#d97706", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, state="disabled"
         )
         self.pause_btn.pack(side="left", padx=3)
 
         self.stop_btn = tk.Button(
-            row2,
-            text="Stop",
-            command=self.stop,
-            bg="#dc2626",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=12,
-            state="disabled",
+            row2, text="Stop", command=self.stop, bg="#dc2626", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, state="disabled"
         )
         self.stop_btn.pack(side="left", padx=3)
 
-        stats = tk.Frame(self.tab_dash, padx=8, pady=6)
+        stats = tk.Frame(self.tab_dash, padx=8, pady=4)
         stats.pack(fill="x")
         stats.columnconfigure((0, 1, 2, 3), weight=1)
         self.lbl_pending = self._card(stats, 0, "TOTAL PENDING", "0", "#1e293b", "#f1f5f9")
@@ -796,27 +1040,47 @@ class App:
         self.lbl_skipped = self._card(stats, 2, "SKIPPED", "0", "#c2410c", "#fff7ed")
         self.lbl_err = self._card(stats, 3, "ERRORS", "0", "#b91c1c", "#fef2f2")
 
-        qa = ttk.LabelFrame(self.tab_dash, text="Last Replied Ticket", padding=8)
+        qa = ttk.LabelFrame(
+            self.tab_dash, text="Last Ticket — Copyable Applicant & Group Details", padding=8
+        )
         qa.pack(fill="x", padx=8, pady=(0, 6))
         qa.columnconfigure((0, 1), weight=1)
 
-        self.lbl_pilgrim = tk.Label(qa, text="Pilgrim: -", font=("Segoe UI", 9, "bold"))
-        self.lbl_pilgrim.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        det_grid = tk.Frame(qa)
+        det_grid.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        det_grid.columnconfigure((0, 1), weight=1)
+
+        self.d_name_var = self._make_copyable_field(det_grid, 0, 0, "Name:")
+        self.d_cat_var = self._make_copyable_field(det_grid, 0, 1, "Category:")
+        self.d_email_var = self._make_copyable_field(det_grid, 1, 0, "Email:")
+        self.d_phone_var = self._make_copyable_field(det_grid, 1, 1, "Phone:")
+        self.d_group_var = self._make_copyable_field(det_grid, 2, 0, "Group ID:")
+        self.d_gsize_var = self._make_copyable_field(det_grid, 2, 1, "Group Size:")
+
+        tk.Label(qa, text="Group Members (applicant names only, selectable):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
+            row=1, column=0, columnspan=2, sticky="w"
+        )
+        self.g_members_box = scrolledtext.ScrolledText(
+            qa, height=3, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa"
+        )
+        self.g_members_box.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(1, 6))
+        self.g_members_box.configure(state="disabled")
+
         tk.Label(qa, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").grid(
-            row=1, column=0, sticky="w"
+            row=3, column=0, sticky="w"
         )
         tk.Label(qa, text="Answer Sent:", font=("Segoe UI", 8, "bold"), fg="#15803d").grid(
-            row=1, column=1, sticky="w", padx=(8, 0)
+            row=3, column=1, sticky="w", padx=(8, 0)
         )
 
         self.q_box = scrolledtext.ScrolledText(
-            qa, height=4, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f8fafc"
+            qa, height=3, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f8fafc"
         )
-        self.q_box.grid(row=2, column=0, sticky="nsew", padx=(0, 4))
+        self.q_box.grid(row=4, column=0, sticky="nsew", padx=(0, 4))
         self.a_box = scrolledtext.ScrolledText(
-            qa, height=4, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f0fdf4"
+            qa, height=3, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f0fdf4"
         )
-        self.a_box.grid(row=2, column=1, sticky="nsew", padx=(4, 0))
+        self.a_box.grid(row=4, column=1, sticky="nsew", padx=(4, 0))
 
         logf = ttk.LabelFrame(self.tab_dash, text="Live Log", padding=6)
         logf.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -883,60 +1147,28 @@ class App:
         rbtns.grid(row=6, column=0, sticky="ew")
 
         tk.Button(
-            rbtns,
-            text="Save Template",
-            command=self._save_template,
-            bg="#059669",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=14,
-            pady=5,
+            rbtns, text="Save Template", command=self._save_template, bg="#059669", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=14, pady=5
         ).pack(side="left", padx=(0, 8))
 
         tk.Button(
-            rbtns,
-            text="Save & Set Active",
-            command=self._save_and_activate_template,
-            bg="#2563eb",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=14,
-            pady=5,
+            rbtns, text="Save & Set Active", command=self._save_and_activate_template, bg="#2563eb", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=14, pady=5
         ).pack(side="left", padx=(0, 8))
 
         tk.Button(
-            rbtns,
-            text="Sync Central",
-            command=self._sync_central,
-            bg="#475569",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=14,
-            pady=5,
+            rbtns, text="Sync Central", command=self._sync_central, bg="#475569", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=14, pady=5
         ).pack(side="left", padx=(0, 8))
 
         tk.Button(
-            rbtns,
-            text="Check Update",
-            command=self._manual_check_update,
-            bg="#0f172a",
-            fg="white",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            padx=14,
-            pady=5,
+            rbtns, text="Check Update", command=self._manual_check_update, bg="#0f172a", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=14, pady=5
         ).pack(side="left")
 
         self.editing_old_name = None
 
     def _card(self, parent, col, title, val, fg, bg):
-        f = tk.Frame(parent, bg=bg, bd=1, relief="solid", padx=8, pady=6)
+        f = tk.Frame(parent, bg=bg, bd=1, relief="solid", padx=8, pady=5)
         f.grid(row=0, column=col, sticky="ew", padx=4)
         tk.Label(f, text=title, font=("Segoe UI", 8, "bold"), fg=fg, bg=bg).pack()
-        lbl = tk.Label(f, text=val, font=("Segoe UI", 18, "bold"), fg=fg, bg=bg)
+        lbl = tk.Label(f, text=val, font=("Segoe UI", 16, "bold"), fg=fg, bg=bg)
         lbl.pack()
         return lbl
 
@@ -1094,27 +1326,48 @@ class App:
         else:
             messagebox.showinfo("Up to Date", f"You are running the latest version (v{APP_VERSION}).")
 
-    def prompt_manual_review(self, pilgrim_name: str, query_text: str):
+    def prompt_manual_review(self, details: dict, query_text: str):
         result = {"action": "skip", "reply": ""}
         done_evt = threading.Event()
+        pilgrim_name = details.get("name", "")
 
         def _open():
             win = tk.Toplevel(self.root)
-            win.title(f"Review Ticket — {pilgrim_name or 'Applicant'}")
-            win.geometry("680x500")
+            win.title(f"Review Ticket {details.get('ticket_no', '')} — {pilgrim_name or 'Applicant'}")
+            win.geometry("760x660")
             win.grab_set()
 
-            tk.Label(
-                win,
-                text=f"Pilgrim: {pilgrim_name or 'Applicant'}",
-                font=("Segoe UI", 10, "bold"),
-            ).pack(anchor="w", padx=12, pady=(10, 2))
+            df = ttk.LabelFrame(win, text="Applicant & Group Details (click Copy or select text)", padding=6)
+            df.pack(fill="x", padx=12, pady=(8, 4))
+            df.columnconfigure((0, 1), weight=1)
+
+            v_name = self._make_copyable_field(df, 0, 0, "Name:")
+            v_cat = self._make_copyable_field(df, 0, 1, "Category:")
+            v_email = self._make_copyable_field(df, 1, 0, "Email:")
+            v_phone = self._make_copyable_field(df, 1, 1, "Phone:")
+            v_grp = self._make_copyable_field(df, 2, 0, "Group ID:")
+            v_gsize = self._make_copyable_field(df, 2, 1, "Group Size:")
+
+            v_name.set(details.get("name", ""))
+            v_cat.set(details.get("category", ""))
+            v_email.set(details.get("email", ""))
+            v_phone.set(details.get("phone", ""))
+            v_grp.set(details.get("group_id", ""))
+            v_gsize.set(details.get("group_size", ""))
+
+            tk.Label(df, text="Group Members (applicant names only):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
+                row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
+            )
+            gm_txt = scrolledtext.ScrolledText(df, height=3, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
+            gm_txt.grid(row=4, column=0, columnspan=2, sticky="ew")
+            gm_txt.insert("1.0", details.get("group_members", "N/A"))
+            gm_txt.configure(state="disabled")
 
             tk.Label(win, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(
-                anchor="w", padx=12
+                anchor="w", padx=12, pady=(4, 0)
             )
-            q_txt = scrolledtext.ScrolledText(win, height=5, wrap="word", font=("Segoe UI", 9), bg="#f8fafc")
-            q_txt.pack(fill="x", padx=12, pady=(2, 8))
+            q_txt = scrolledtext.ScrolledText(win, height=4, wrap="word", font=("Segoe UI", 9), bg="#f8fafc")
+            q_txt.pack(fill="x", padx=12, pady=(2, 6))
             q_txt.insert("1.0", query_text)
             q_txt.configure(state="disabled")
 
@@ -1134,9 +1387,9 @@ class App:
             tk.Label(picker, text=f"  ({reason})", font=("Segoe UI", 8), fg="#475569").pack(side="left")
 
             tk.Label(win, text="Reply to Send (editable):", font=("Segoe UI", 8, "bold"), fg="#15803d").pack(
-                anchor="w", padx=12, pady=(4, 0)
+                anchor="w", padx=12, pady=(2, 0)
             )
-            a_txt = scrolledtext.ScrolledText(win, height=8, wrap="word", font=("Segoe UI", 10))
+            a_txt = scrolledtext.ScrolledText(win, height=7, wrap="word", font=("Segoe UI", 10))
             a_txt.pack(fill="both", expand=True, padx=12, pady=(2, 8))
 
             def _load_selected(_e=None):
@@ -1210,10 +1463,20 @@ class App:
             ),
         )
 
-    def update_qa(self, name: str, query: str, answer: str):
+    def update_qa(self, details: dict, query: str, answer: str):
         def _do():
-            self.lbl_pilgrim.configure(text=f"Pilgrim: {name or 'Applicant'}")
-            for box, content in ((self.q_box, query), (self.a_box, answer)):
+            self.d_name_var.set(details.get("name", ""))
+            self.d_cat_var.set(details.get("category", ""))
+            self.d_email_var.set(details.get("email", ""))
+            self.d_phone_var.set(details.get("phone", ""))
+            self.d_group_var.set(details.get("group_id", ""))
+            self.d_gsize_var.set(details.get("group_size", ""))
+
+            for box, content in (
+                (self.g_members_box, details.get("group_members", "")),
+                (self.q_box, query),
+                (self.a_box, answer),
+            ):
                 box.configure(state="normal")
                 box.delete("1.0", "end")
                 box.insert("1.0", content)
@@ -1280,8 +1543,8 @@ class App:
                     time.sleep(0.3)
 
                 self.log(
-                    f"Started. Date filter: {self._live_date or 'ALL'} | "
-                    f"Queue Wait: {self._live_wait_s}s | Reply Delay: {self._live_reply_delay_s}s"
+                    f"Started. Category: {self._live_category} | Date: {self._live_date or 'ALL'} | "
+                    f"Wait: {self._live_wait_s}s | Delay: {self._live_reply_delay_s}s"
                 )
 
                 while not self.stop_event.is_set():
@@ -1297,22 +1560,24 @@ class App:
                         target_date = self._live_date
                         if target_date:
                             page.locator('input[name="date"]').fill(target_date)
+                        apply_category_filter(page, self._live_category, self.log)
                         page.locator('select[name="status_id"]').select_option(label="Pending")
                         page.locator(
                             'xpath=//button[contains(normalize-space(.), "Apply Filter")]'
                         ).click()
                         page.wait_for_timeout(1500)
 
-                        links = page.locator(
-                            'xpath=//tbody[contains(@class,"divide-y")]//a[normalize-space(.)="Process"]'
-                        ).all()
+                        links = get_matching_category_links(page, self._live_category)
 
-                        self.pending = extract_total_pending(page, len(links))
+                        if self._live_category == "All Categories":
+                            self.pending = extract_total_pending(page, len(links))
+                        else:
+                            self.pending = len(links)
                         self.update_ui()
 
                         if not links:
                             self.log(
-                                f"No pending tickets found. Waiting {self._live_wait_s}s (live adjustable)..."
+                                f"No pending tickets for '{self._live_category}'. Waiting {self._live_wait_s}s..."
                             )
                             if not self._responsive_sleep(lambda: self._live_wait_s):
                                 break
@@ -1326,8 +1591,22 @@ class App:
                         page.wait_for_selector("#status_id", timeout=30000)
 
                         query_text = extract_ticket_query(page)
-                        name = extract_pilgrim_name(page)
+                        details = extract_ticket_details(page)
 
+                        if self.fetch_group_var.get() and details.get("group_url"):
+                            self.log(f"Fetching group details in background for {details.get('group_id')}...")
+                            g_size, g_members = fetch_group_details_in_background(
+                                context, details["group_url"], self.log
+                            )
+                            details["group_size"] = g_size
+                            details["group_members"] = g_members
+                        else:
+                            details["group_size"] = "Skipped"
+                            details["group_members"] = ""
+
+                        self.update_qa(details, query_text, "(Preparing reply...)")
+
+                        name = details.get("name", "")
                         if self.auto_reply_var.get():
                             active_name = self.store["active_template"]
                             if self.smart_match_var.get():
@@ -1340,7 +1619,7 @@ class App:
                             tpl_text = self.store["templates"].get(chosen_name, "")
                             reply_text = personalize(tpl_text, name)
                         else:
-                            action, reply_text = self.prompt_manual_review(name, query_text)
+                            action, reply_text = self.prompt_manual_review(details, query_text)
                             if action == "stop":
                                 break
                             if action == "skip":
@@ -1375,9 +1654,9 @@ class App:
                         self.done += 1
                         self.pending = max(0, self.pending - 1)
                         self.update_ui()
-                        self.update_qa(name, query_text, reply_text)
+                        self.update_qa(details, query_text, reply_text)
                         self.log(
-                            f"(#{self.done}) Replied to {name or 'Applicant'} | Query: {query_text[:80]}"
+                            f"(#{self.done}) Replied to {name or 'Applicant'} [{details.get('category', '')}] | Group: {details.get('group_size', '')}"
                         )
 
                     except Exception as e:
