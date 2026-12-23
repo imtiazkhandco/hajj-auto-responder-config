@@ -20,7 +20,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.4"
+APP_VERSION = "1.6"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -364,7 +364,7 @@ def launch_browser_context(playwright, log_fn):
 
 
 # ============================================================
-# PLAYWRIGHT HELPERS: CATEGORY FILTER, TICKET DETAILS & GROUP SCRAPER
+# PLAYWRIGHT HELPERS: STRICT PENDING, CATEGORY, DETAILS & GROUP
 # ============================================================
 def extract_total_pending(page, fallback: int) -> int:
     try:
@@ -375,6 +375,38 @@ def extract_total_pending(page, fallback: int) -> int:
     except Exception:
         pass
     return fallback
+
+
+def apply_pending_status_filter(page, log_fn) -> bool:
+    """Forces the Status dropdown to Pending only."""
+    try:
+        applied = page.evaluate(
+            """() => {
+                const selects = Array.from(document.querySelectorAll('select'));
+                for (const sel of selects) {
+                    const opts = Array.from(sel.options || []);
+                    const isStatus = /status/i.test(sel.name || '') || /status/i.test(sel.id || '');
+                    const hasPending = opts.some(o => /^pending$/i.test(o.text.trim()));
+                    if (!isStatus && !hasPending) continue;
+
+                    const match = opts.find(o => /^pending$/i.test(o.text.trim()))
+                        || opts.find(o => /pending/i.test(o.text.trim()));
+                    if (match) {
+                        sel.value = match.value;
+                        sel.dispatchEvent(new Event('change', { bubbles: true }));
+                        sel.dispatchEvent(new Event('input', { bubbles: true }));
+                        return true;
+                    }
+                }
+                return false;
+            }"""
+        )
+        if not applied:
+            page.locator('select[name="status_id"]').select_option(label="Pending")
+        return True
+    except Exception as e:
+        log_fn(f"Status filter warning: could not force Pending ({e})")
+        return False
 
 
 def apply_category_filter(page, category_label: str, log_fn) -> bool:
@@ -415,10 +447,11 @@ def apply_category_filter(page, category_label: str, log_fn) -> bool:
         return False
 
 
-def get_matching_category_links(page, target_category: str) -> list:
+def get_matching_category_links(page, target_category: str) -> list[tuple[object, str]]:
     """
-    Returns Process links strictly for rows matching target_category.
-    If target_category is 'All Categories', returns all Process links on the page.
+    Returns list of (Process_link_locator, ticket_no) strictly for rows that:
+      1) Have status PENDING (ignores Resolved/Closed rows)
+      2) Match target_category (unless 'All Categories')
     """
     want = (target_category or "All Categories").strip().lower()
     rows = page.locator('xpath=//tbody[contains(@class,"divide-y")]//tr').all()
@@ -428,12 +461,18 @@ def get_matching_category_links(page, target_category: str) -> list:
             link = row.locator('xpath=.//a[normalize-space(.)="Process"]')
             if link.count() == 0:
                 continue
-            if want == "all categories":
-                matched.append(link.first)
+            row_text = re.sub(r"\s+", " ", (row.inner_text() or "")).strip()
+            row_l = row_text.lower()
+
+            if "pending" not in row_l or "resolved" in row_l:
                 continue
-            row_text = re.sub(r"\s+", " ", (row.inner_text() or "")).strip().lower()
-            if want in row_text:
-                matched.append(link.first)
+
+            if want != "all categories" and want not in row_l:
+                continue
+
+            m_tkt = re.search(r"\b(TKT-\d{4}-\d+)\b", row_text, re.I)
+            tkt_no = m_tkt.group(1) if m_tkt else ""
+            matched.append((link.first, tkt_no))
         except Exception:
             continue
     return matched
@@ -641,28 +680,55 @@ def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[
 
 
 def extract_ticket_query(page) -> str:
+    """
+    Strictly extracts ONLY the current ticket's message inside the
+    'Pilgrim Query Message' card, ignoring 'Previous Queries' history below.
+    """
     try:
-        candidates = page.locator(
-            ".whitespace-pre-wrap, p.text-slate-800, div.text-slate-800"
-        ).all_inner_texts()
-        cleaned = []
-        for raw in candidates:
-            t = re.sub(r"\s+", " ", (raw or "").replace("\u00a0", " ")).strip()
-            if not t or t.lower() in ("ticket created", "query"):
-                continue
-            m = re.search(
-                r"Pilgrim Query Message\s*(?:User ID:\s*\d+\s*\|\s*[^|]+?\s*)?(.+?)(?:\s+ATTACHMENT\b|\s+Timeline Log\b|\s+Process & Respond\b|\s+Forward Ticket\b|$)",
-                t,
-                re.I,
-            )
-            if m:
-                t = m.group(1).strip()
-            if len(t) > 1 and not any(
-                k in t.lower() for k in ("forward ticket", "save & notify", "timeline log")
-            ):
-                cleaned.append(t)
-        if cleaned:
-            return max(cleaned, key=len)
+        query_text = page.evaluate(
+            """() => {
+                const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, div, span, p'));
+                const targetHeading = headings.find(el =>
+                    el.children.length <= 2 &&
+                    /^pilgrim\\s+query\\s+message/i.test((el.innerText || '').trim())
+                );
+
+                if (targetHeading) {
+                    let card = targetHeading.parentElement;
+                    for (let i = 0; i < 4 && card; i++) {
+                        const text = (card.innerText || '').trim();
+                        if (/previous\\s+queries/i.test(text)) break;
+                        const body = card.querySelector('.whitespace-pre-wrap, p.text-slate-800, div.text-slate-800');
+                        if (body) {
+                            const msg = (body.innerText || '').replace(/\\s+/g, ' ').trim();
+                            if (msg && msg.length > 1) return msg;
+                        }
+                        card = card.parentElement;
+                    }
+                }
+
+                const blocks = Array.from(document.querySelectorAll('.whitespace-pre-wrap, p.text-slate-800, div.text-slate-800'));
+                for (const b of blocks) {
+                    let parent = b.parentElement;
+                    let inPrevious = false;
+                    for (let i = 0; i < 6 && parent; i++) {
+                        if (/previous\\s+queries/i.test(parent.innerText || '')) {
+                            inPrevious = true;
+                            break;
+                        }
+                        parent = parent.parentElement;
+                    }
+                    if (inPrevious) continue;
+                    const msg = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (msg && msg.length > 5 && !/^(ticket created|query)$/i.test(msg)) {
+                        return msg;
+                    }
+                }
+                return '';
+            }"""
+        )
+        if query_text:
+            return query_text.strip()
     except Exception:
         pass
     return "(Query text not found)"
@@ -718,8 +784,8 @@ class App:
         self.root.title(
             f"Hajj Auto-Responder v{APP_VERSION} — Developed By Imtiaz Khan IT Cell"
         )
-        self.root.geometry("980x820")
-        self.root.minsize(840, 680)
+        self.root.geometry("980x850")
+        self.root.minsize(840, 700)
 
         self.store = load_template_store()
         self.stop_event = threading.Event()
@@ -951,7 +1017,7 @@ class App:
     def _build_dashboard_tab(self):
         cfg = ttk.LabelFrame(
             self.tab_dash,
-            text="Settings, Category Filter & Live Speed Control (changes apply in real time)",
+            text="Settings, Category Filter & Live Speed Control (Pending tickets only)",
             padding=8,
         )
         cfg.pack(fill="x", padx=8, pady=(8, 4))
@@ -1041,7 +1107,7 @@ class App:
         self.lbl_err = self._card(stats, 3, "ERRORS", "0", "#b91c1c", "#fef2f2")
 
         qa = ttk.LabelFrame(
-            self.tab_dash, text="Last Ticket — Copyable Applicant & Group Details", padding=8
+            self.tab_dash, text="Current / Last Ticket — Copyable Applicant & Group Details", padding=8
         )
         qa.pack(fill="x", padx=8, pady=(0, 6))
         qa.columnconfigure((0, 1), weight=1)
@@ -1050,12 +1116,13 @@ class App:
         det_grid.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         det_grid.columnconfigure((0, 1), weight=1)
 
-        self.d_name_var = self._make_copyable_field(det_grid, 0, 0, "Name:")
+        self.d_tkt_var = self._make_copyable_field(det_grid, 0, 0, "Ticket #:")
         self.d_cat_var = self._make_copyable_field(det_grid, 0, 1, "Category:")
-        self.d_email_var = self._make_copyable_field(det_grid, 1, 0, "Email:")
-        self.d_phone_var = self._make_copyable_field(det_grid, 1, 1, "Phone:")
-        self.d_group_var = self._make_copyable_field(det_grid, 2, 0, "Group ID:")
-        self.d_gsize_var = self._make_copyable_field(det_grid, 2, 1, "Group Size:")
+        self.d_name_var = self._make_copyable_field(det_grid, 1, 0, "Name:")
+        self.d_email_var = self._make_copyable_field(det_grid, 1, 1, "Email:")
+        self.d_phone_var = self._make_copyable_field(det_grid, 2, 0, "Phone:")
+        self.d_group_var = self._make_copyable_field(det_grid, 2, 1, "Group ID:")
+        self.d_gsize_var = self._make_copyable_field(det_grid, 3, 0, "Group Size:")
 
         tk.Label(qa, text="Group Members (applicant names only, selectable):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
             row=1, column=0, columnspan=2, sticky="w"
@@ -1334,32 +1401,34 @@ class App:
         def _open():
             win = tk.Toplevel(self.root)
             win.title(f"Review Ticket {details.get('ticket_no', '')} — {pilgrim_name or 'Applicant'}")
-            win.geometry("760x660")
+            win.geometry("760x690")
             win.grab_set()
 
             df = ttk.LabelFrame(win, text="Applicant & Group Details (click Copy or select text)", padding=6)
             df.pack(fill="x", padx=12, pady=(8, 4))
             df.columnconfigure((0, 1), weight=1)
 
-            v_name = self._make_copyable_field(df, 0, 0, "Name:")
+            v_tkt = self._make_copyable_field(df, 0, 0, "Ticket #:")
             v_cat = self._make_copyable_field(df, 0, 1, "Category:")
-            v_email = self._make_copyable_field(df, 1, 0, "Email:")
-            v_phone = self._make_copyable_field(df, 1, 1, "Phone:")
-            v_grp = self._make_copyable_field(df, 2, 0, "Group ID:")
-            v_gsize = self._make_copyable_field(df, 2, 1, "Group Size:")
+            v_name = self._make_copyable_field(df, 1, 0, "Name:")
+            v_email = self._make_copyable_field(df, 1, 1, "Email:")
+            v_phone = self._make_copyable_field(df, 2, 0, "Phone:")
+            v_grp = self._make_copyable_field(df, 2, 1, "Group ID:")
+            v_gsize = self._make_copyable_field(df, 3, 0, "Group Size:")
 
-            v_name.set(details.get("name", ""))
+            v_tkt.set(details.get("ticket_no", ""))
             v_cat.set(details.get("category", ""))
+            v_name.set(details.get("name", ""))
             v_email.set(details.get("email", ""))
             v_phone.set(details.get("phone", ""))
             v_grp.set(details.get("group_id", ""))
             v_gsize.set(details.get("group_size", ""))
 
             tk.Label(df, text="Group Members (applicant names only):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
-                row=3, column=0, columnspan=2, sticky="w", pady=(4, 0)
+                row=4, column=0, columnspan=2, sticky="w", pady=(4, 0)
             )
             gm_txt = scrolledtext.ScrolledText(df, height=3, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
-            gm_txt.grid(row=4, column=0, columnspan=2, sticky="ew")
+            gm_txt.grid(row=5, column=0, columnspan=2, sticky="ew")
             gm_txt.insert("1.0", details.get("group_members", "N/A"))
             gm_txt.configure(state="disabled")
 
@@ -1465,8 +1534,9 @@ class App:
 
     def update_qa(self, details: dict, query: str, answer: str):
         def _do():
-            self.d_name_var.set(details.get("name", ""))
+            self.d_tkt_var.set(details.get("ticket_no", ""))
             self.d_cat_var.set(details.get("category", ""))
+            self.d_name_var.set(details.get("name", ""))
             self.d_email_var.set(details.get("email", ""))
             self.d_phone_var.set(details.get("phone", ""))
             self.d_group_var.set(details.get("group_id", ""))
@@ -1543,7 +1613,7 @@ class App:
                     time.sleep(0.3)
 
                 self.log(
-                    f"Started. Category: {self._live_category} | Date: {self._live_date or 'ALL'} | "
+                    f"Started (Pending Only). Category: {self._live_category} | Date: {self._live_date or 'ALL'} | "
                     f"Wait: {self._live_wait_s}s | Delay: {self._live_reply_delay_s}s"
                 )
 
@@ -1561,7 +1631,7 @@ class App:
                         if target_date:
                             page.locator('input[name="date"]').fill(target_date)
                         apply_category_filter(page, self._live_category, self.log)
-                        page.locator('select[name="status_id"]').select_option(label="Pending")
+                        apply_pending_status_filter(page, self.log)
                         page.locator(
                             'xpath=//button[contains(normalize-space(.), "Apply Filter")]'
                         ).click()
@@ -1586,12 +1656,36 @@ class App:
                         if not self._wait_while_paused():
                             break
 
-                        links[0].click()
+                        target_link, row_ticket_no = links[0]
+                        target_link.click()
                         page.wait_for_selector("#admin_remarks", timeout=30000)
                         page.wait_for_selector("#status_id", timeout=30000)
 
                         query_text = extract_ticket_query(page)
                         details = extract_ticket_details(page)
+                        if not details.get("ticket_no") and row_ticket_no:
+                            details["ticket_no"] = row_ticket_no
+
+                        # Double-check the open ticket's own CURRENT STATUS badge is Pending
+                        try:
+                            page_status_ok = page.evaluate(
+                                """() => {
+                                    const m = (document.body.innerText || '').match(/CURRENT\\s+STATUS\\s*\\n\\s*([^\\n]+)/i);
+                                    if (!m) return true;
+                                    return /pending/i.test(m[1]) && !/resolved|closed/i.test(m[1]);
+                                }"""
+                            )
+                            if not page_status_ok:
+                                self.skipped += 1
+                                self.update_ui()
+                                self.log(f"Skipped {details.get('ticket_no', '')} — status is no longer Pending.")
+                                page.go_back()
+                                page.wait_for_selector("tbody.divide-y", timeout=30000)
+                                continue
+                        except Exception:
+                            pass
+
+                        self.log(f"Opened PENDING ticket: {details.get('ticket_no') or 'Unknown'}")
 
                         if self.fetch_group_var.get() and details.get("group_url"):
                             self.log(f"Fetching group details in background for {details.get('group_id')}...")
@@ -1625,7 +1719,7 @@ class App:
                             if action == "skip":
                                 self.skipped += 1
                                 self.update_ui()
-                                self.log(f"Skipped ticket for {name or 'Applicant'}.")
+                                self.log(f"Skipped ticket {details.get('ticket_no', '')} ({name or 'Applicant'}).")
                                 page.go_back()
                                 page.wait_for_selector("tbody.divide-y", timeout=30000)
                                 continue
@@ -1656,7 +1750,8 @@ class App:
                         self.update_ui()
                         self.update_qa(details, query_text, reply_text)
                         self.log(
-                            f"(#{self.done}) Replied to {name or 'Applicant'} [{details.get('category', '')}] | Group: {details.get('group_size', '')}"
+                            f"(#{self.done}) Replied to {details.get('ticket_no', '')} | {name or 'Applicant'} "
+                            f"[{details.get('category', '')}] | Group: {details.get('group_size', '')}"
                         )
 
                     except Exception as e:
