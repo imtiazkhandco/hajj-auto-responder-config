@@ -34,7 +34,7 @@ TEMPLATES_FILE = os.path.join(APP_DIR, "templates.json")
 PROFILE_DIR = os.path.join(APP_DIR, "hajj_browser_profile")
 TICKETS_URL = "https://hajj.mora.gov.pk/admin/queries/tickets"
 
-CENTRAL_API_URL = "https://script.google.com/macros/s/AKfycbzC2uf5owP0as_fps_owkVrF2H8HAISL-e3MAPVV0e5b0Zua4Vi3g5kXfPrEgP5SI3E/exec"
+CENTRAL_API_URL = "https://script.google.com/macros/s/AKfycbzDLQTzoN5Mb_fik7lkOQzHF0pDfE3Q2p5qBbmPu4G53YSNlKZf5AvyaeJhqimy9XNT/exec"
 GITHUB_VERSION_URL = "https://raw.githubusercontent.com/imtiazkhandco/hajj-auto-responder-config/main/version.json"
 GITHUB_SCRIPT_URL = "https://raw.githubusercontent.com/imtiazkhandco/hajj-auto-responder-config/main/auto_reply.py"
 CURRENT_USER = os.environ.get("USERNAME", "Operator")
