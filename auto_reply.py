@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -17,10 +18,16 @@ try:
 except ImportError:
     requests = None
 
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = None
+    ImageTk = None
+
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.6"
+APP_VERSION = "1.7"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -364,7 +371,7 @@ def launch_browser_context(playwright, log_fn):
 
 
 # ============================================================
-# PLAYWRIGHT HELPERS: STRICT PENDING, CATEGORY, DETAILS & GROUP
+# PLAYWRIGHT HELPERS: STRICT PENDING, CATEGORY, DETAILS, GROUP & ATTACHMENT
 # ============================================================
 def extract_total_pending(page, fallback: int) -> int:
     try:
@@ -732,6 +739,60 @@ def extract_ticket_query(page) -> str:
     except Exception:
         pass
     return "(Query text not found)"
+
+
+def extract_ticket_attachment(page) -> str:
+    """
+    Finds the 'View / Download Attachment' URL strictly inside the current
+    'Pilgrim Query Message' card (ignoring Previous Queries).
+    """
+    try:
+        url = page.evaluate(
+            """() => {
+                const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, div, span, p'));
+                const targetHeading = headings.find(el =>
+                    el.children.length <= 2 &&
+                    /^pilgrim\\s+query\\s+message/i.test((el.innerText || '').trim())
+                );
+                if (targetHeading) {
+                    let card = targetHeading.parentElement;
+                    for (let i = 0; i < 4 && card; i++) {
+                        if (/previous\\s+queries/i.test(card.innerText || '')) break;
+                        const links = Array.from(card.querySelectorAll('a[href]'));
+                        const match = links.find(l =>
+                            /view\\s*\\/\\s*download|attachment/i.test(l.innerText || '') ||
+                            /attachment|download|storage/i.test(l.href || '')
+                        );
+                        if (match && match.href) return match.href;
+                        card = card.parentElement;
+                    }
+                }
+                const allLinks = Array.from(document.querySelectorAll('a[href]'));
+                for (const l of allLinks) {
+                    if (/view\\s*\\/\\s*download\\s*attachment/i.test(l.innerText || '')) {
+                        return l.href;
+                    }
+                }
+                return '';
+            }"""
+        )
+        return (url or "").strip()
+    except Exception:
+        return ""
+
+
+def download_attachment_bytes(context, url: str) -> tuple[bytes | None, str]:
+    """Downloads attachment using the logged-in Playwright session cookies."""
+    if not url:
+        return None, ""
+    try:
+        resp = context.request.get(url, timeout=20000)
+        if resp.ok:
+            ctype = (resp.headers.get("content-type") or "").lower()
+            return resp.body(), ctype
+    except Exception:
+        pass
+    return None, ""
 
 
 def personalize(text: str, name: str) -> str:
@@ -1393,7 +1454,14 @@ class App:
         else:
             messagebox.showinfo("Up to Date", f"You are running the latest version (v{APP_VERSION}).")
 
-    def prompt_manual_review(self, details: dict, query_text: str):
+    def prompt_manual_review(
+        self,
+        details: dict,
+        query_text: str,
+        attachment_url: str = "",
+        attachment_bytes: bytes | None = None,
+        attachment_ctype: str = "",
+    ):
         result = {"action": "skip", "reply": ""}
         done_evt = threading.Event()
         pilgrim_name = details.get("name", "")
@@ -1401,11 +1469,61 @@ class App:
         def _open():
             win = tk.Toplevel(self.root)
             win.title(f"Review Ticket {details.get('ticket_no', '')} — {pilgrim_name or 'Applicant'}")
-            win.geometry("760x690")
+            win.geometry("1100x750" if attachment_url else "780x710")
             win.grab_set()
 
-            df = ttk.LabelFrame(win, text="Applicant & Group Details (click Copy or select text)", padding=6)
-            df.pack(fill="x", padx=12, pady=(8, 4))
+            # ===== TOP ACTION BAR (Always visible at the top) =====
+            top_bar = tk.Frame(win, bg="#0f172a", padx=12, pady=8)
+            top_bar.pack(fill="x", side="top")
+
+            def _send():
+                txt = a_txt.get("1.0", "end").strip()
+                if not txt:
+                    messagebox.showwarning("Empty Reply", "Reply cannot be empty.", parent=win)
+                    return
+                result["action"] = "send"
+                result["reply"] = txt
+                win.destroy()
+                done_evt.set()
+
+            def _skip():
+                result["action"] = "skip"
+                win.destroy()
+                done_evt.set()
+
+            def _stop():
+                result["action"] = "stop"
+                win.destroy()
+                done_evt.set()
+
+            tk.Button(
+                top_bar, text="Send Reply", command=_send, bg="#059669", fg="white",
+                font=("Segoe UI", 9, "bold"), padx=14, pady=5, relief="flat"
+            ).pack(side="left", padx=(0, 8))
+            tk.Button(
+                top_bar, text="Skip Ticket", command=_skip, bg="#f59e0b", fg="#0f172a",
+                font=("Segoe UI", 9, "bold"), padx=14, pady=5, relief="flat"
+            ).pack(side="left", padx=(0, 8))
+            tk.Button(
+                top_bar, text="Stop Bot", command=_stop, bg="#dc2626", fg="white",
+                font=("Segoe UI", 9, "bold"), padx=14, pady=5, relief="flat"
+            ).pack(side="right")
+
+            if attachment_url:
+                tk.Button(
+                    top_bar, text="Open Attachment", command=lambda: webbrowser.open(attachment_url),
+                    bg="#2563eb", fg="white", font=("Segoe UI", 9, "bold"), padx=12, pady=5, relief="flat"
+                ).pack(side="right", padx=(0, 8))
+
+            # ===== MAIN CONTENT (Left: Details + Query + Reply | Right: Attachment) =====
+            body = tk.Frame(win)
+            body.pack(fill="both", expand=True, padx=10, pady=8)
+
+            left = tk.Frame(body)
+            left.pack(side="left", fill="both", expand=True)
+
+            df = ttk.LabelFrame(left, text="Applicant & Group Details (click Copy or select text)", padding=6)
+            df.pack(fill="x", pady=(0, 6))
             df.columnconfigure((0, 1), weight=1)
 
             v_tkt = self._make_copyable_field(df, 0, 0, "Ticket #:")
@@ -1432,11 +1550,11 @@ class App:
             gm_txt.insert("1.0", details.get("group_members", "N/A"))
             gm_txt.configure(state="disabled")
 
-            tk.Label(win, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(
-                anchor="w", padx=12, pady=(4, 0)
+            tk.Label(left, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(
+                anchor="w", pady=(2, 0)
             )
-            q_txt = scrolledtext.ScrolledText(win, height=4, wrap="word", font=("Segoe UI", 9), bg="#f8fafc")
-            q_txt.pack(fill="x", padx=12, pady=(2, 6))
+            q_txt = scrolledtext.ScrolledText(left, height=5, wrap="word", font=("Segoe UI", 9), bg="#f8fafc")
+            q_txt.pack(fill="x", pady=(2, 6))
             q_txt.insert("1.0", query_text)
             q_txt.configure(state="disabled")
 
@@ -1444,22 +1562,20 @@ class App:
                 query_text, self.store["templates"], self.store["active_template"]
             )
 
-            picker = tk.Frame(win)
-            picker.pack(fill="x", padx=12, pady=(0, 4))
-            tk.Label(picker, text="Select Template:", font=("Segoe UI", 9, "bold")).pack(
-                side="left", padx=(0, 6)
-            )
+            picker = tk.Frame(left)
+            picker.pack(fill="x", pady=(0, 4))
+            tk.Label(picker, text="Select Template:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
             names = list(self.store["templates"].keys())
             pick_var = tk.StringVar(value=suggested_name)
-            combo = ttk.Combobox(picker, textvariable=pick_var, values=names, state="readonly", width=32)
+            combo = ttk.Combobox(picker, textvariable=pick_var, values=names, state="readonly", width=30)
             combo.pack(side="left")
             tk.Label(picker, text=f"  ({reason})", font=("Segoe UI", 8), fg="#475569").pack(side="left")
 
-            tk.Label(win, text="Reply to Send (editable):", font=("Segoe UI", 8, "bold"), fg="#15803d").pack(
-                anchor="w", padx=12, pady=(2, 0)
+            tk.Label(left, text="Reply to Send (editable):", font=("Segoe UI", 8, "bold"), fg="#15803d").pack(
+                anchor="w", pady=(2, 0)
             )
-            a_txt = scrolledtext.ScrolledText(win, height=7, wrap="word", font=("Segoe UI", 10))
-            a_txt.pack(fill="both", expand=True, padx=12, pady=(2, 8))
+            a_txt = scrolledtext.ScrolledText(left, height=9, wrap="word", font=("Segoe UI", 10))
+            a_txt.pack(fill="both", expand=True, pady=(2, 0))
 
             def _load_selected(_e=None):
                 tpl = self.store["templates"].get(pick_var.get(), "")
@@ -1469,38 +1585,76 @@ class App:
             combo.bind("<<ComboboxSelected>>", _load_selected)
             _load_selected()
 
-            btns = tk.Frame(win)
-            btns.pack(fill="x", padx=12, pady=(0, 12))
+            # ===== RIGHT PANEL: ZOOMABLE ATTACHMENT PREVIEW =====
+            if attachment_url:
+                right = ttk.LabelFrame(body, text="Attachment Preview (Zoom / Scroll)", padding=6, width=400)
+                right.pack(side="right", fill="both", expand=False, padx=(10, 0))
+                right.pack_propagate(False)
 
-            def _send():
-                txt = a_txt.get("1.0", "end").strip()
-                if not txt:
-                    messagebox.showwarning("Empty Reply", "Reply cannot be empty.", parent=win)
-                    return
-                result["action"] = "send"
-                result["reply"] = txt
-                win.destroy()
-                done_evt.set()
+                zoom_bar = tk.Frame(right)
+                zoom_bar.pack(fill="x", pady=(0, 4))
 
-            def _skip():
-                result["action"] = "skip"
-                win.destroy()
-                done_evt.set()
+                zoom_state = {"scale": 1.0, "pil_img": None, "tk_img": None}
 
-            def _stop():
-                result["action"] = "stop"
-                win.destroy()
-                done_evt.set()
+                if Image is not None and attachment_bytes and (
+                    "image" in attachment_ctype
+                    or re.search(r"\.(jpg|jpeg|png|webp|bmp|gif)(\?|$)", attachment_url, re.I)
+                ):
+                    try:
+                        zoom_state["pil_img"] = Image.open(io.BytesIO(attachment_bytes))
+                    except Exception:
+                        zoom_state["pil_img"] = None
 
-            tk.Button(
-                btns, text="Send Reply", command=_send, bg="#059669", fg="white", font=("Segoe UI", 9, "bold"), padx=14, pady=5, relief="flat"
-            ).pack(side="left", padx=(0, 8))
-            tk.Button(
-                btns, text="Skip Ticket", command=_skip, bg="#f59e0b", fg="#0f172a", font=("Segoe UI", 9, "bold"), padx=14, pady=5, relief="flat"
-            ).pack(side="left", padx=(0, 8))
-            tk.Button(
-                btns, text="Stop Bot", command=_stop, bg="#dc2626", fg="white", font=("Segoe UI", 9, "bold"), padx=14, pady=5, relief="flat"
-            ).pack(side="right")
+                if zoom_state["pil_img"] is not None:
+                    canvas = tk.Canvas(right, bg="#0f172a", highlightthickness=0)
+                    v_sb = ttk.Scrollbar(right, orient="vertical", command=canvas.yview)
+                    h_sb = ttk.Scrollbar(right, orient="horizontal", command=canvas.xview)
+                    canvas.configure(yscrollcommand=v_sb.set, xscrollcommand=h_sb.set)
+
+                    v_sb.pack(side="right", fill="y")
+                    h_sb.pack(side="bottom", fill="x")
+                    canvas.pack(fill="both", expand=True)
+
+                    def _render_img():
+                        img = zoom_state["pil_img"]
+                        s = zoom_state["scale"]
+                        new_w = max(50, int(img.width * s))
+                        new_h = max(50, int(img.height * s))
+                        resized = img.resize((new_w, new_h), Image.LANCZOS)
+                        zoom_state["tk_img"] = ImageTk.PhotoImage(resized)
+                        canvas.delete("all")
+                        canvas.create_image(0, 0, anchor="nw", image=zoom_state["tk_img"])
+                        canvas.configure(scrollregion=(0, 0, new_w, new_h))
+
+                    def _fit():
+                        img = zoom_state["pil_img"]
+                        fit_w = 370 / max(1, img.width)
+                        fit_h = 580 / max(1, img.height)
+                        zoom_state["scale"] = min(fit_w, fit_h, 1.0)
+                        _render_img()
+
+                    def _zoom(factor: float):
+                        zoom_state["scale"] = max(0.2, min(5.0, zoom_state["scale"] * factor))
+                        _render_img()
+
+                    def _on_wheel(event):
+                        _zoom(1.15 if event.delta > 0 else 0.87)
+
+                    canvas.bind("<MouseWheel>", _on_wheel)
+
+                    tk.Button(zoom_bar, text="Zoom +", command=lambda: _zoom(1.25), bg="#e2e8f0", relief="flat", padx=8).pack(side="left", padx=2)
+                    tk.Button(zoom_bar, text="Zoom -", command=lambda: _zoom(0.8), bg="#e2e8f0", relief="flat", padx=8).pack(side="left", padx=2)
+                    tk.Button(zoom_bar, text="Fit", command=_fit, bg="#e2e8f0", relief="flat", padx=8).pack(side="left", padx=2)
+                    win.after(80, _fit)
+                else:
+                    msg = (
+                        "PDF / non-image attachment detected.\n\nClick 'Open Attachment' above to view it."
+                        if "pdf" in attachment_ctype or attachment_url.lower().endswith(".pdf")
+                        else "Preview requires Pillow (pip install pillow).\n\nClick 'Open Attachment' above to view it."
+                    )
+                    tk.Label(right, text=msg, justify="center", wraplength=340, fg="#475569", font=("Segoe UI", 9)).pack(
+                        expand=True, pady=40
+                    )
 
             win.protocol("WM_DELETE_WINDOW", _skip)
 
@@ -1687,6 +1841,14 @@ class App:
 
                         self.log(f"Opened PENDING ticket: {details.get('ticket_no') or 'Unknown'}")
 
+                        attachment_url = extract_ticket_attachment(page)
+                        attachment_bytes, attachment_ctype = (None, "")
+                        if attachment_url:
+                            self.log("Attachment found — downloading preview...")
+                            attachment_bytes, attachment_ctype = download_attachment_bytes(
+                                context, attachment_url
+                            )
+
                         if self.fetch_group_var.get() and details.get("group_url"):
                             self.log(f"Fetching group details in background for {details.get('group_id')}...")
                             g_size, g_members = fetch_group_details_in_background(
@@ -1713,7 +1875,9 @@ class App:
                             tpl_text = self.store["templates"].get(chosen_name, "")
                             reply_text = personalize(tpl_text, name)
                         else:
-                            action, reply_text = self.prompt_manual_review(details, query_text)
+                            action, reply_text = self.prompt_manual_review(
+                                details, query_text, attachment_url, attachment_bytes, attachment_ctype
+                            )
                             if action == "stop":
                                 break
                             if action == "skip":
