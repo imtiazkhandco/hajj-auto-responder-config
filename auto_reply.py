@@ -27,7 +27,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.7"
+APP_VERSION = "1.8"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -592,8 +592,9 @@ def extract_ticket_details(page) -> dict:
 
 def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[str, str]:
     """
-    Opens the Linked Group URL in a background tab, extracts the actual Group Size
-    and Applicant Names ONLY (no CNICs or Nominee CNICs), then closes the tab.
+    Opens the Linked Group URL in a background tab, extracts each member's
+    Name, Role (LEADER/MEMBER), and CNIC strictly from the Member Information
+    card headers (ignoring Nominee CNICs), then closes the tab.
     """
     if not group_url:
         return "N/A", "No linked group URL found on this ticket."
@@ -606,75 +607,95 @@ def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[
 
         data = bg_page.evaluate(
             """() => {
-                const bodyText = document.body.innerText || '';
+                const bodyText = (document.body.innerText || '').replace(/\\r/g, '');
                 const lines = bodyText.split('\\n').map(l => l.trim()).filter(Boolean);
-                const names = [];
-                const seen = new Set();
-
-                const isJunk = (s) => {
-                    if (!s || s.length < 3 || s.length > 60) return true;
-                    if (/\\d/.test(s)) return true;
-                    if (/^(cnic|nominee|applicant|member|active|inactive|group|leader|gender|male|female|name|full name|father|husband|date|dob|status|action|cnic number|passport|mobile|phone|email|address|relation|blood)$/i.test(s)) return true;
-                    if (/(cnic|nominee|passport|information|details|verified|fetched|payment|challan|psid|urdu|sindhi|punjabi|pashto|balochi)/i.test(s)) return true;
-                    return false;
-                };
+                const members = [];
+                const seenCnic = new Set();
 
                 let inMembers = false;
                 for (let i = 0; i < lines.length; i++) {
                     const l = lines[i];
 
-                    if (/member\\s+information/i.test(l)) {
+                    if (/^member\\s+information$/i.test(l)) {
                         inMembers = true;
                         continue;
                     }
                     if (!inMembers) continue;
 
-                    if (/^(active|member|group leader)$/i.test(l) && i > 0) {
-                        let cand = lines[i - 1]
-                            .replace(/\\b(ACTIVE|MEMBER|GROUP LEADER|GENDER|MALE|FEMALE)\\b/gi, '')
-                            .trim();
-                        if (!isJunk(cand) && !seen.has(cand.toLowerCase())) {
-                            seen.add(cand.toLowerCase());
-                            names.push(cand);
-                            continue;
-                        }
-                    }
+                    // Matches the exact card header line: "CNIC: 34403-4961967-5"
+                    const cnicMatch = l.match(/^CNIC\\s*:\\s*(\\d{5}-\\d{7}-\\d)$/i);
+                    if (cnicMatch) {
+                        const cnic = cnicMatch[1];
+                        if (seenCnic.has(cnic)) continue;
+                        seenCnic.add(cnic);
 
-                    if (/^(full\\s*name|applicant\\s*name|name)$/i.test(l) && i + 1 < lines.length) {
-                        const prevContext = lines.slice(Math.max(0, i - 3), i).join(' ');
-                        if (/nominee|next of kin|emergency/i.test(prevContext)) continue;
-
-                        const cand = lines[i + 1].trim();
-                        if (!isJunk(cand) && !seen.has(cand.toLowerCase())) {
-                            seen.add(cand.toLowerCase());
-                            names.push(cand);
+                        let name = '';
+                        let role = '';
+                        for (let j = i - 1; j >= Math.max(0, i - 3); j--) {
+                            const prev = lines[j];
+                            if (/^(gender|male|female|id\\s*:)/i.test(prev)) continue;
+                            if (/^(leader|group leader|member|active)$/i.test(prev)) {
+                                if (/leader/i.test(prev)) role = 'LEADER';
+                                continue;
+                            }
+                            if (/leader/i.test(prev)) role = 'LEADER';
+                            const cleaned = prev
+                                .replace(/\\b(LEADER|GROUP LEADER|MEMBER|ACTIVE|INACTIVE)\\b/gi, '')
+                                .replace(/ID\\s*:\\s*\\d+/gi, '')
+                                .replace(/\\s+/g, ' ')
+                                .trim();
+                            if (cleaned.length >= 3 && !/\\d{5}-\\d{7}-\\d/.test(cleaned)) {
+                                name = cleaned;
+                                break;
+                            }
                         }
+
+                        members.push({
+                            name: name || 'Applicant',
+                            role: role,
+                            cnic: cnic
+                        });
                     }
                 }
 
-                let groupSize = names.length;
-                const sizeMatch = bodyText.match(/NO\\.\\s*OF\\s*APPLICANTS[^\\d]*(\\d+)/i);
-                if (sizeMatch) {
-                    const parsed = parseInt(sizeMatch[1], 10);
-                    if (parsed > 0) groupSize = parsed;
+                // Fallback: look for "CNIC NUMBER" inside APPLICANT INFORMATION blocks
+                if (members.length === 0) {
+                    const fallbackBlocks = bodyText.split(/APPLICANT\\s+INFORMATION/i).slice(1);
+                    for (const block of fallbackBlocks) {
+                        const cm = block.match(/CNIC\\s*NUMBER\\s*\\n\\s*(\\d{5}-\\d{7}-\\d)/i);
+                        if (!cm || seenCnic.has(cm[1])) continue;
+                        seenCnic.add(cm[1]);
+                        const gm = block.match(/GIVEN\\s*NAME\\s*\\n\\s*([^\\n]+)/i);
+                        const sm = block.match(/SURNAME\\s*\\n\\s*([^\\n]+)/i);
+                        const fullName = [gm ? gm[1].trim() : '', sm ? sm[1].trim() : ''].filter(Boolean).join(' ');
+                        members.push({
+                            name: fullName || 'Applicant',
+                            role: '',
+                            cnic: cm[1]
+                        });
+                    }
                 }
 
-                return { groupSize, names };
+                return {
+                    groupSize: members.length,
+                    members: members
+                };
             }"""
         )
 
         size = int(data.get("groupSize", 0))
-        names = data.get("names", [])
+        members = data.get("members", [])
 
-        if not names and size == 0:
-            return "Unknown", "Group page loaded, but applicant names could not be parsed."
+        if not members:
+            return "Unknown", "Group page loaded, but member names and CNICs could not be parsed."
 
         size_str = f"{size} Member{'s' if size != 1 else ''}"
-        if names:
-            lines_out = [f"{idx}. {nm}" for idx, nm in enumerate(names, start=1)]
-            return size_str, "\n".join(lines_out)
+        lines_out = []
+        for idx, m in enumerate(members, start=1):
+            role_tag = f" ({m['role']})" if m.get("role") else ""
+            lines_out.append(f"{idx}. {m['name']}{role_tag} | CNIC: {m['cnic']}")
 
-        return size_str, f"Total in group: {size_str}"
+        return size_str, "\n".join(lines_out)
     except Exception as e:
         log_fn(f"Group info fetch error: {e}")
         return "Error", f"Could not load group page: {e}"
@@ -1185,7 +1206,7 @@ class App:
         self.d_group_var = self._make_copyable_field(det_grid, 2, 1, "Group ID:")
         self.d_gsize_var = self._make_copyable_field(det_grid, 3, 0, "Group Size:")
 
-        tk.Label(qa, text="Group Members (applicant names only, selectable):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
+        tk.Label(qa, text="Group Members (Names & CNICs, selectable):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
             row=1, column=0, columnspan=2, sticky="w"
         )
         self.g_members_box = scrolledtext.ScrolledText(
@@ -1542,7 +1563,7 @@ class App:
             v_grp.set(details.get("group_id", ""))
             v_gsize.set(details.get("group_size", ""))
 
-            tk.Label(df, text="Group Members (applicant names only):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
+            tk.Label(df, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
                 row=4, column=0, columnspan=2, sticky="w", pady=(4, 0)
             )
             gm_txt = scrolledtext.ScrolledText(df, height=3, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
