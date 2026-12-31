@@ -27,7 +27,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.8"
+APP_VERSION = "1.9"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -501,6 +501,7 @@ def extract_ticket_details(page) -> dict:
         "group_url": "",
         "group_size": "",
         "group_members": "",
+        "payment_orders": "",
     }
     try:
         raw = page.evaluate(
@@ -590,14 +591,16 @@ def extract_ticket_details(page) -> dict:
     return details
 
 
-def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[str, str]:
+def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[str, str, str]:
     """
-    Opens the Linked Group URL in a background tab, extracts each member's
-    Name, Role (LEADER/MEMBER), and CNIC strictly from the Member Information
-    card headers (ignoring Nominee CNICs), then closes the tab.
+    Opens the Linked Group URL in a background tab, extracts:
+      1) Group Size
+      2) Applicant Names, Roles & CNICs (ignoring Nominee CNICs)
+      3) Payment Orders & Challans table rows
+    then closes the background tab.
     """
     if not group_url:
-        return "N/A", "No linked group URL found on this ticket."
+        return "N/A", "No linked group URL found on this ticket.", "No payment data."
 
     bg_page = None
     try:
@@ -612,6 +615,33 @@ def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[
                 const members = [];
                 const seenCnic = new Set();
 
+                // ---- 1) SCRAPE PAYMENT ORDERS & CHALLANS TABLE ----
+                const payments = [];
+                const tables = Array.from(document.querySelectorAll('table'));
+                for (const tbl of tables) {
+                    const headerText = (tbl.querySelector('thead')?.innerText || tbl.rows[0]?.innerText || '').toLowerCase();
+                    if (!headerText.includes('challan id') || !headerText.includes('status')) continue;
+
+                    const rows = Array.from(tbl.querySelectorAll('tbody tr'));
+                    for (const tr of rows) {
+                        const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').replace(/\\s+/g, ' ').trim());
+                        if (cells.length >= 8) {
+                            payments.push({
+                                challan_id: cells[0],
+                                installment: cells[1],
+                                ptype: cells[2],
+                                method: cells[3],
+                                amount: cells[4],
+                                apps: cells[5],
+                                status: cells[6],
+                                date: cells[7],
+                            });
+                        }
+                    }
+                    if (payments.length > 0) break;
+                }
+
+                // ---- 2) SCRAPE MEMBER INFORMATION CARDS ----
                 let inMembers = false;
                 for (let i = 0; i < lines.length; i++) {
                     const l = lines[i];
@@ -622,7 +652,6 @@ def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[
                     }
                     if (!inMembers) continue;
 
-                    // Matches the exact card header line: "CNIC: 34403-4961967-5"
                     const cnicMatch = l.match(/^CNIC\\s*:\\s*(\\d{5}-\\d{7}-\\d)$/i);
                     if (cnicMatch) {
                         const cnic = cnicMatch[1];
@@ -658,7 +687,6 @@ def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[
                     }
                 }
 
-                // Fallback: look for "CNIC NUMBER" inside APPLICANT INFORMATION blocks
                 if (members.length === 0) {
                     const fallbackBlocks = bodyText.split(/APPLICANT\\s+INFORMATION/i).slice(1);
                     for (const block of fallbackBlocks) {
@@ -678,27 +706,43 @@ def fetch_group_details_in_background(context, group_url: str, log_fn) -> tuple[
 
                 return {
                     groupSize: members.length,
-                    members: members
+                    members: members,
+                    payments: payments
                 };
             }"""
         )
 
         size = int(data.get("groupSize", 0))
         members = data.get("members", [])
+        payments = data.get("payments", [])
 
         if not members:
-            return "Unknown", "Group page loaded, but member names and CNICs could not be parsed."
+            size_str = "Unknown"
+            members_str = "Group page loaded, but member names and CNICs could not be parsed."
+        else:
+            size_str = f"{size} Member{'s' if size != 1 else ''}"
+            lines_out = []
+            for idx, m in enumerate(members, start=1):
+                role_tag = f" ({m['role']})" if m.get("role") else ""
+                lines_out.append(f"{idx}. {m['name']}{role_tag} | CNIC: {m['cnic']}")
+            members_str = "\n".join(lines_out)
 
-        size_str = f"{size} Member{'s' if size != 1 else ''}"
-        lines_out = []
-        for idx, m in enumerate(members, start=1):
-            role_tag = f" ({m['role']})" if m.get("role") else ""
-            lines_out.append(f"{idx}. {m['name']}{role_tag} | CNIC: {m['cnic']}")
+        if not payments:
+            payments_str = "No payment orders / challans found."
+        else:
+            p_lines = []
+            for idx, p in enumerate(payments, start=1):
+                p_lines.append(
+                    f"{idx}. {p['challan_id']} | {p['installment']} | {p['ptype']} | "
+                    f"Method: {p['method']} | {p['amount']} | Apps: {p['apps']} | "
+                    f"Status: {p['status']} | {p['date']}"
+                )
+            payments_str = "\n".join(p_lines)
 
-        return size_str, "\n".join(lines_out)
+        return size_str, members_str, payments_str
     except Exception as e:
         log_fn(f"Group info fetch error: {e}")
-        return "Error", f"Could not load group page: {e}"
+        return "Error", f"Could not load group page: {e}", "Could not load payments."
     finally:
         if bg_page is not None:
             try:
@@ -866,8 +910,8 @@ class App:
         self.root.title(
             f"Hajj Auto-Responder v{APP_VERSION} — Developed By Imtiaz Khan IT Cell"
         )
-        self.root.geometry("980x850")
-        self.root.minsize(840, 700)
+        self.root.geometry("980x880")
+        self.root.minsize(840, 720)
 
         self.store = load_template_store()
         self.stop_event = threading.Event()
@@ -1215,21 +1259,30 @@ class App:
         self.g_members_box.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(1, 6))
         self.g_members_box.configure(state="disabled")
 
+        tk.Label(qa, text="Payment Orders & Challans (selectable):", font=("Segoe UI", 8, "bold"), fg="#b45309").grid(
+            row=3, column=0, columnspan=2, sticky="w"
+        )
+        self.g_payments_box = scrolledtext.ScrolledText(
+            qa, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb"
+        )
+        self.g_payments_box.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(1, 6))
+        self.g_payments_box.configure(state="disabled")
+
         tk.Label(qa, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").grid(
-            row=3, column=0, sticky="w"
+            row=5, column=0, sticky="w"
         )
         tk.Label(qa, text="Answer Sent:", font=("Segoe UI", 8, "bold"), fg="#15803d").grid(
-            row=3, column=1, sticky="w", padx=(8, 0)
+            row=5, column=1, sticky="w", padx=(8, 0)
         )
 
         self.q_box = scrolledtext.ScrolledText(
             qa, height=3, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f8fafc"
         )
-        self.q_box.grid(row=4, column=0, sticky="nsew", padx=(0, 4))
+        self.q_box.grid(row=6, column=0, sticky="nsew", padx=(0, 4))
         self.a_box = scrolledtext.ScrolledText(
             qa, height=3, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f0fdf4"
         )
-        self.a_box.grid(row=4, column=1, sticky="nsew", padx=(4, 0))
+        self.a_box.grid(row=6, column=1, sticky="nsew", padx=(4, 0))
 
         logf = ttk.LabelFrame(self.tab_dash, text="Live Log", padding=6)
         logf.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -1490,7 +1543,7 @@ class App:
         def _open():
             win = tk.Toplevel(self.root)
             win.title(f"Review Ticket {details.get('ticket_no', '')} — {pilgrim_name or 'Applicant'}")
-            win.geometry("1100x750" if attachment_url else "780x710")
+            win.geometry("1120x800" if attachment_url else "800x760")
             win.grab_set()
 
             # ===== TOP ACTION BAR (Always visible at the top) =====
@@ -1570,6 +1623,14 @@ class App:
             gm_txt.grid(row=5, column=0, columnspan=2, sticky="ew")
             gm_txt.insert("1.0", details.get("group_members", "N/A"))
             gm_txt.configure(state="disabled")
+
+            tk.Label(df, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").grid(
+                row=6, column=0, columnspan=2, sticky="w", pady=(4, 0)
+            )
+            pm_txt = scrolledtext.ScrolledText(df, height=3, wrap="word", font=("Segoe UI", 8), bg="#fffbeb")
+            pm_txt.grid(row=7, column=0, columnspan=2, sticky="ew")
+            pm_txt.insert("1.0", details.get("payment_orders", "N/A"))
+            pm_txt.configure(state="disabled")
 
             tk.Label(left, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(
                 anchor="w", pady=(2, 0)
@@ -1719,6 +1780,7 @@ class App:
 
             for box, content in (
                 (self.g_members_box, details.get("group_members", "")),
+                (self.g_payments_box, details.get("payment_orders", "")),
                 (self.q_box, query),
                 (self.a_box, answer),
             ):
@@ -1871,15 +1933,17 @@ class App:
                             )
 
                         if self.fetch_group_var.get() and details.get("group_url"):
-                            self.log(f"Fetching group details in background for {details.get('group_id')}...")
-                            g_size, g_members = fetch_group_details_in_background(
+                            self.log(f"Fetching group & payment details in background for {details.get('group_id')}...")
+                            g_size, g_members, g_payments = fetch_group_details_in_background(
                                 context, details["group_url"], self.log
                             )
                             details["group_size"] = g_size
                             details["group_members"] = g_members
+                            details["payment_orders"] = g_payments
                         else:
                             details["group_size"] = "Skipped"
                             details["group_members"] = ""
+                            details["payment_orders"] = ""
 
                         self.update_qa(details, query_text, "(Preparing reply...)")
 
