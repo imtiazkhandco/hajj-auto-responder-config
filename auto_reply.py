@@ -25,7 +25,7 @@ except ImportError:
     requests = None
 
 try:
-    from PIL import Image, ImageTk, ImageSequence
+    from PIL import Image, ImageTk
 except ImportError:
     Image = None
     ImageTk = None
@@ -33,7 +33,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "2.3"
+APP_VERSION = "2.2"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -1458,31 +1458,6 @@ class App:
             "gsize": v_gsize,
         }
 
-    def _load_gif(self, filename):
-        try:
-            with Image.open(os.path.join(APP_DIR, filename)) as im:
-                return [
-                    (ImageTk.PhotoImage(f.convert("RGB").resize((320, 200), Image.LANCZOS)),
-                     f.info.get("duration", 100))
-                    for f in ImageSequence.Iterator(im)
-                ]
-        except Exception:
-            return []
-
-    def _play_gif(self, name, i=0):
-        if i == 0 and self._gif_job:
-            self.root.after_cancel(self._gif_job)
-        frames = self.gifs.get(name)
-        if not frames:
-            return
-        img, ms = frames[i]
-        self.gif_label.configure(image=img)
-        i += 1
-        if i == len(frames):
-            name, i = "waiting", 0
-            self._gif_job = None
-        self._gif_job = self.root.after(ms, self._play_gif, name, i)
-
     def _build_dashboard_tab(self):
         cfg = ttk.LabelFrame(
             self.tab_dash,
@@ -1645,11 +1620,6 @@ class App:
         qa_h.add(a_wrap, weight=1)
 
         right_qa = tk.Frame(main_h)
-        self.gifs = {n: self._load_gif(f"{n}.gif") for n in ("waiting", "new_ticket")}
-        self.gif_label = tk.Label(right_qa)
-        self.gif_label.pack()
-        self._gif_job = None
-        self._play_gif("waiting")
         tk.Label(
             right_qa,
             text="Previous Tickets (Last 3 Asked & Replied):",
@@ -2301,7 +2271,6 @@ class App:
                             pass
 
                         self.log(f"Opened PENDING ticket: {details.get('ticket_no') or 'Unknown'}")
-                        self.root.after(0, self._play_gif, "new_ticket")
 
                         attachment_url = extract_ticket_attachment(page)
                         attachment_bytes, attachment_ctype = (None, "")
