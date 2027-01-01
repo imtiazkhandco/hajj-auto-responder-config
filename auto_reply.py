@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -12,6 +13,11 @@ import webbrowser
 from datetime import datetime
 from tkinter import messagebox, scrolledtext, ttk
 from playwright.sync_api import sync_playwright
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 try:
     import requests
@@ -27,7 +33,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "2.1"
+APP_VERSION = "2.2"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -1033,16 +1039,204 @@ class App:
 
         self.tab_dash = ttk.Frame(self.notebook)
         self.tab_tpl = ttk.Frame(self.notebook)
+        self.tab_break = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_dash, text="  Dashboard & Live Monitor  ")
         self.notebook.add(self.tab_tpl, text="  Reply Templates (Central)  ")
+        self.notebook.add(self.tab_break, text="  Break Zone (Games & Video)  ")
 
         self._build_dashboard_tab()
         self._build_templates_tab()
+        self._build_break_tab()
         self._refresh_template_ui()
 
         threading.Thread(target=self._startup_sync, daemon=True).start()
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _notify_new_ticket(self, ticket_no: str, name: str):
+        """Alerts the operator with a beep and taskbar flash when a manual ticket arrives."""
+        def _alert():
+            try:
+                if winsound is not None:
+                    winsound.Beep(950, 220)
+                    winsound.Beep(1250, 220)
+                else:
+                    self.root.bell()
+            except Exception:
+                pass
+            try:
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                self.root.after(400, lambda: self.root.attributes("-topmost", False))
+            except Exception:
+                pass
+            if hasattr(self, "break_status_lbl"):
+                self.break_status_lbl.configure(
+                    text=f"NEW TICKET: {ticket_no or 'Pending'} — {name or 'Applicant'} (Manual Review Open)",
+                    bg="#fef3c7",
+                    fg="#b45309",
+                )
+        self.root.after(0, _alert)
+
+    def _build_break_tab(self):
+        self.break_status_lbl = tk.Label(
+            self.tab_break,
+            text="Queue Idle — Relax! Auto-Reply mode handles tickets silently in the background.",
+            font=("Segoe UI", 9, "bold"),
+            bg="#e0f2fe",
+            fg="#0369a1",
+            pady=6,
+        )
+        self.break_status_lbl.pack(fill="x", padx=10, pady=(8, 4))
+
+        pane = ttk.PanedWindow(self.tab_break, orient="horizontal")
+        pane.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        # ---- LEFT: Quick Video & Web Launcher ----
+        vid_frame = ttk.LabelFrame(pane, text="Watch Videos (Opens in Your Browser)", padding=10)
+        pane.add(vid_frame, weight=1)
+
+        tk.Label(vid_frame, text="Paste YouTube / Video URL:", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        self.video_url_var = tk.StringVar(value="https://www.youtube.com")
+        url_row = tk.Frame(vid_frame)
+        url_row.pack(fill="x", pady=(4, 10))
+        ttk.Entry(url_row, textvariable=self.video_url_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            url_row,
+            text="Open",
+            command=lambda: webbrowser.open(self.video_url_var.get().strip() or "https://www.youtube.com"),
+            bg="#dc2626",
+            fg="white",
+            font=("Segoe UI", 8, "bold"),
+            relief="flat",
+            padx=10,
+            pady=3,
+        ).pack(side="right")
+
+        tk.Label(vid_frame, text="Quick Links:", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(6, 4))
+        for label, url, color in [
+            ("YouTube Home", "https://www.youtube.com", "#dc2626"),
+            ("YouTube Trending", "https://www.youtube.com/feed/trending", "#b91c1c"),
+            ("Chess Puzzles", "https://www.chess.com/puzzles", "#15803d"),
+            ("Google News", "https://news.google.com", "#2563eb"),
+        ]:
+            tk.Button(
+                vid_frame,
+                text=label,
+                command=lambda u=url: webbrowser.open(u),
+                bg=color,
+                fg="white",
+                font=("Segoe UI", 9, "bold"),
+                relief="flat",
+                pady=5,
+            ).pack(fill="x", pady=3)
+
+        # ---- RIGHT: Built-in Snake Game ----
+        game_frame = ttk.LabelFrame(pane, text="Built-in Mini Game: Snake (Use Arrow Keys)", padding=8)
+        pane.add(game_frame, weight=2)
+
+        top_g = tk.Frame(game_frame)
+        top_g.pack(fill="x", pady=(0, 4))
+
+        self.snake_score_lbl = tk.Label(top_g, text="Score: 0", font=("Segoe UI", 10, "bold"), fg="#0f766e")
+        self.snake_score_lbl.pack(side="left")
+
+        cell = 16
+        cols, rows = 26, 20
+        canvas = tk.Canvas(
+            game_frame, width=cols * cell, height=rows * cell, bg="#0f172a", highlightthickness=0
+        )
+        canvas.pack(pady=4)
+
+        state = {
+            "snake": [(10, 10), (9, 10), (8, 10)],
+            "dir": (1, 0),
+            "next_dir": (1, 0),
+            "food": (16, 10),
+            "score": 0,
+            "running": False,
+            "job": None,
+        }
+
+        def _spawn_food():
+            while True:
+                p = (random.randint(0, cols - 1), random.randint(0, rows - 1))
+                if p not in state["snake"]:
+                    state["food"] = p
+                    return
+
+        def _draw():
+            canvas.delete("all")
+            fx, fy = state["food"]
+            canvas.create_oval(
+                fx * cell + 2, fy * cell + 2, (fx + 1) * cell - 2, (fy + 1) * cell - 2,
+                fill="#ef4444", outline=""
+            )
+            for idx, (x, y) in enumerate(state["snake"]):
+                color = "#22c55e" if idx == 0 else "#4ade80"
+                canvas.create_rectangle(
+                    x * cell + 1, y * cell + 1, (x + 1) * cell - 1, (y + 1) * cell - 1,
+                    fill=color, outline=""
+                )
+
+        def _tick():
+            if not state["running"]:
+                return
+            dx, dy = state["next_dir"]
+            state["dir"] = (dx, dy)
+            hx, hy = state["snake"][0]
+            nx, ny = (hx + dx) % cols, (hy + dy) % rows
+            if (nx, ny) in state["snake"]:
+                state["running"] = False
+                canvas.create_text(
+                    (cols * cell) // 2, (rows * cell) // 2,
+                    text=f"Game Over! Score: {state['score']}\nClick Start to replay",
+                    fill="white", font=("Segoe UI", 12, "bold"), justify="center"
+                )
+                return
+            state["snake"].insert(0, (nx, ny))
+            if (nx, ny) == state["food"]:
+                state["score"] += 10
+                self.snake_score_lbl.configure(text=f"Score: {state['score']}")
+                _spawn_food()
+            else:
+                state["snake"].pop()
+            _draw()
+            state["job"] = self.root.after(110, _tick)
+
+        def _start_game():
+            if state["job"]:
+                try:
+                    self.root.after_cancel(state["job"])
+                except Exception:
+                    pass
+            state["snake"] = [(10, 10), (9, 10), (8, 10)]
+            state["dir"] = (1, 0)
+            state["next_dir"] = (1, 0)
+            state["score"] = 0
+            state["running"] = True
+            self.snake_score_lbl.configure(text="Score: 0")
+            _spawn_food()
+            canvas.focus_set()
+            _draw()
+            _tick()
+
+        def _on_key(e):
+            if not state["running"]:
+                return
+            cur_dx, cur_dy = state["dir"]
+            moves = {"Up": (0, -1), "Down": (0, 1), "Left": (-1, 0), "Right": (1, 0)}
+            if e.keysym in moves:
+                ndx, ndy = moves[e.keysym]
+                if (ndx, ndy) != (-cur_dx, -cur_dy):
+                    state["next_dir"] = (ndx, ndy)
+
+        canvas.bind("<Key>", _on_key)
+        tk.Button(
+            top_g, text="Start / Restart Snake", command=_start_game,
+            bg="#059669", fg="white", font=("Segoe UI", 8, "bold"), relief="flat", padx=10, pady=3
+        ).pack(side="right")
+        _draw()
 
     def _copy_to_clipboard(self, value: str, label: str = ""):
         if not value:
@@ -1372,15 +1566,12 @@ class App:
         )
         outer_v.add(qa, weight=4)
 
-        # Horizontal split: Left Workspace <--> Right Previous Tickets
         main_h = ttk.PanedWindow(qa, orient="horizontal")
         main_h.pack(fill="both", expand=True)
 
-        # ---- LEFT VERTICAL STACK (each box freely resizable!) ----
         left_v = ttk.PanedWindow(main_h, orient="vertical")
         main_h.add(left_v, weight=3)
 
-        # 1) Applicant Fields (2 draggable horizontal columns!)
         det_pane, dvars = self._build_details_paned(left_v)
         self.d_tkt_var = dvars["tkt"]
         self.d_cat_var = dvars["cat"]
@@ -1391,7 +1582,6 @@ class App:
         self.d_gsize_var = dvars["gsize"]
         left_v.add(det_pane, weight=1)
 
-        # 2) Group Members
         gm_wrap = tk.Frame(left_v)
         tk.Label(gm_wrap, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").pack(anchor="w")
         self.g_members_box = scrolledtext.ScrolledText(
@@ -1401,7 +1591,6 @@ class App:
         self.g_members_box.configure(state="disabled")
         left_v.add(gm_wrap, weight=1)
 
-        # 3) Payment Orders & Challans
         pm_wrap = tk.Frame(left_v)
         tk.Label(pm_wrap, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").pack(anchor="w")
         self.g_payments_box = scrolledtext.ScrolledText(
@@ -1411,7 +1600,6 @@ class App:
         self.g_payments_box.configure(state="disabled")
         left_v.add(pm_wrap, weight=1)
 
-        # 4) Query Received <--> Answer Sent (horizontal draggable split!)
         qa_h = ttk.PanedWindow(left_v, orient="horizontal")
         left_v.add(qa_h, weight=2)
 
@@ -1431,7 +1619,6 @@ class App:
         self.a_box.pack(fill="both", expand=True)
         qa_h.add(a_wrap, weight=1)
 
-        # ---- RIGHT PANE: Previous Tickets (draggable width!) ----
         right_qa = tk.Frame(main_h)
         tk.Label(
             right_qa,
@@ -1446,7 +1633,6 @@ class App:
         self.prev_tickets_box.configure(state="disabled")
         main_h.add(right_qa, weight=2)
 
-        # ---- LIVE LOG (draggable height!) ----
         logf = ttk.LabelFrame(outer_v, text="Live Log", padding=4)
         outer_v.add(logf, weight=1)
         self.log_box = scrolledtext.ScrolledText(
@@ -1709,7 +1895,6 @@ class App:
             win.geometry("1240x820" if attachment_url else "1040x780")
             win.grab_set()
 
-            # ===== TOP ACTION BAR (Always visible at the top) =====
             top_bar = tk.Frame(win, bg="#0f172a", padx=12, pady=8)
             top_bar.pack(fill="x", side="top")
 
@@ -1752,15 +1937,12 @@ class App:
                     bg="#2563eb", fg="white", font=("Segoe UI", 9, "bold"), padx=12, pady=5, relief="flat"
                 ).pack(side="right", padx=(0, 8))
 
-            # ===== FULLY DRAGGABLE MAIN SPLIT (Left <--> Right) =====
             body = ttk.PanedWindow(win, orient="horizontal")
             body.pack(fill="both", expand=True, padx=10, pady=8)
 
-            # ---- LEFT SIDE (Vertical PanedWindow) ----
             left_v = ttk.PanedWindow(body, orient="vertical")
             body.add(left_v, weight=3)
 
-            # 1) Applicant Fields (2 draggable horizontal columns!)
             det_pane, dvars = self._build_details_paned(left_v)
             dvars["tkt"].set(details.get("ticket_no", ""))
             dvars["cat"].set(details.get("category", ""))
@@ -1771,7 +1953,6 @@ class App:
             dvars["gsize"].set(details.get("group_size", ""))
             left_v.add(det_pane, weight=1)
 
-            # 2) Group Members
             gm_wrap = tk.Frame(left_v)
             tk.Label(gm_wrap, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").pack(anchor="w")
             gm_txt = scrolledtext.ScrolledText(gm_wrap, height=2, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
@@ -1780,7 +1961,6 @@ class App:
             gm_txt.configure(state="disabled")
             left_v.add(gm_wrap, weight=1)
 
-            # 3) Payment Orders & Challans
             pm_wrap = tk.Frame(left_v)
             tk.Label(pm_wrap, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").pack(anchor="w")
             pm_txt = scrolledtext.ScrolledText(pm_wrap, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb")
@@ -1789,7 +1969,6 @@ class App:
             pm_txt.configure(state="disabled")
             left_v.add(pm_wrap, weight=1)
 
-            # 4) Query Received
             q_wrap = tk.Frame(left_v)
             tk.Label(q_wrap, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(anchor="w")
             q_txt = scrolledtext.ScrolledText(q_wrap, height=4, wrap="word", font=("Segoe UI", 9), bg="#f8fafc")
@@ -1798,7 +1977,6 @@ class App:
             q_txt.configure(state="disabled")
             left_v.add(q_wrap, weight=2)
 
-            # 5) Template Picker + Editable Reply
             a_wrap = tk.Frame(left_v)
             suggested_name, reason = pick_best_template(
                 query_text, self.store["templates"], self.store["active_template"]
@@ -1825,7 +2003,6 @@ class App:
             combo.bind("<<ComboboxSelected>>", _load_selected)
             _load_selected()
 
-            # ---- RIGHT SIDE (Vertical PanedWindow: Prev Tickets <--> Attachment) ----
             right_v = ttk.PanedWindow(body, orient="vertical")
             body.add(right_v, weight=2)
 
@@ -2075,7 +2252,6 @@ class App:
                         if not details.get("ticket_no") and row_ticket_no:
                             details["ticket_no"] = row_ticket_no
 
-                        # Double-check the open ticket's own CURRENT STATUS badge is Pending
                         try:
                             page_status_ok = page.evaluate(
                                 """() => {
@@ -2140,6 +2316,7 @@ class App:
                             tpl_text = self.store["templates"].get(chosen_name, "")
                             reply_text = personalize(tpl_text, name)
                         else:
+                            self._notify_new_ticket(details.get("ticket_no", ""), name)
                             action, reply_text = self.prompt_manual_review(
                                 details, query_text, attachment_url, attachment_bytes, attachment_ctype
                             )
