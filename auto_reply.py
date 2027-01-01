@@ -27,7 +27,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -1007,8 +1007,8 @@ class App:
         self.root.title(
             f"Hajj Auto-Responder v{APP_VERSION} — Developed By Imtiaz Khan IT Cell"
         )
-        self.root.geometry("1080x880")
-        self.root.minsize(900, 720)
+        self.root.geometry("1120x880")
+        self.root.minsize(880, 680)
 
         self.store = load_template_store()
         self.stop_event = threading.Event()
@@ -1206,13 +1206,13 @@ class App:
         )
         self.badge.pack(side="right")
 
-    def _make_copyable_field(self, parent, row, col, label_text: str, width: int = 16):
+    def _make_packed_copyable_field(self, parent, label_text: str, width: int = 12):
+        """Compact copyable row designed for resizable PanedWindow columns."""
         f = tk.Frame(parent)
-        f.grid(row=row, column=col, sticky="ew", padx=(0, 6), pady=2)
-        f.columnconfigure(1, weight=1)
-        tk.Label(f, text=label_text, font=("Segoe UI", 8, "bold"), fg="#475569", width=10, anchor="w").grid(
-            row=0, column=0, sticky="w"
-        )
+        f.pack(fill="x", pady=1, padx=2)
+        tk.Label(
+            f, text=label_text, font=("Segoe UI", 8, "bold"), fg="#475569", width=9, anchor="w"
+        ).pack(side="left")
         var = tk.StringVar(value="")
         ent = tk.Entry(
             f,
@@ -1223,7 +1223,7 @@ class App:
             font=("Segoe UI", 8),
             width=width,
         )
-        ent.grid(row=0, column=1, sticky="ew", padx=(0, 2))
+        ent.pack(side="left", fill="x", expand=True, padx=(0, 2))
         tk.Button(
             f,
             text="Copy",
@@ -1233,9 +1233,36 @@ class App:
             fg="#0f172a",
             relief="flat",
             padx=4,
-            pady=1,
-        ).grid(row=0, column=2)
+            pady=0,
+        ).pack(side="right")
         return var
+
+    def _build_details_paned(self, parent):
+        """Creates a horizontally draggable 2-column applicant details panel."""
+        det_pane = ttk.PanedWindow(parent, orient="horizontal")
+        col_l = tk.Frame(det_pane)
+        col_r = tk.Frame(det_pane)
+        det_pane.add(col_l, weight=1)
+        det_pane.add(col_r, weight=1)
+
+        v_tkt = self._make_packed_copyable_field(col_l, "Ticket #:")
+        v_name = self._make_packed_copyable_field(col_l, "Name:")
+        v_phone = self._make_packed_copyable_field(col_l, "Phone:")
+        v_gsize = self._make_packed_copyable_field(col_l, "Group Size:")
+
+        v_cat = self._make_packed_copyable_field(col_r, "Category:")
+        v_email = self._make_packed_copyable_field(col_r, "Email:")
+        v_grp = self._make_packed_copyable_field(col_r, "Group ID:")
+
+        return det_pane, {
+            "tkt": v_tkt,
+            "cat": v_cat,
+            "name": v_name,
+            "email": v_email,
+            "phone": v_phone,
+            "group": v_grp,
+            "gsize": v_gsize,
+        }
 
     def _build_dashboard_tab(self):
         cfg = ttk.LabelFrame(
@@ -1334,86 +1361,97 @@ class App:
         self.lbl_skipped = self._card(stats, 2, "SKIPPED", "0", "#c2410c", "#fff7ed")
         self.lbl_err = self._card(stats, 3, "ERRORS", "0", "#b91c1c", "#fef2f2")
 
+        # ===== OUTER VERTICAL SPLIT: Ticket Workspace <--> Live Log =====
+        outer_v = ttk.PanedWindow(self.tab_dash, orient="vertical")
+        outer_v.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
         qa = ttk.LabelFrame(
-            self.tab_dash, text="Current / Last Ticket — Compact Details & Previous Tickets", padding=6
+            outer_v,
+            text="Current / Last Ticket — Drag Any Divider (↔ or ↕) to Squeeze/Expand Columns",
+            padding=4,
         )
-        qa.pack(fill="x", padx=8, pady=(0, 6))
-        qa.columnconfigure(0, weight=3)
-        qa.columnconfigure(1, weight=2)
+        outer_v.add(qa, weight=4)
 
-        # ---- LEFT SIDE: Compact Applicant, Group, Payment & Query/Answer ----
-        left_qa = tk.Frame(qa)
-        left_qa.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        left_qa.columnconfigure((0, 1), weight=1)
+        # Horizontal split: Left Workspace <--> Right Previous Tickets
+        main_h = ttk.PanedWindow(qa, orient="horizontal")
+        main_h.pack(fill="both", expand=True)
 
-        det_grid = tk.Frame(left_qa)
-        det_grid.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
-        det_grid.columnconfigure((0, 1), weight=1)
+        # ---- LEFT VERTICAL STACK (each box freely resizable!) ----
+        left_v = ttk.PanedWindow(main_h, orient="vertical")
+        main_h.add(left_v, weight=3)
 
-        self.d_tkt_var = self._make_copyable_field(det_grid, 0, 0, "Ticket #:", width=16)
-        self.d_cat_var = self._make_copyable_field(det_grid, 0, 1, "Category:", width=16)
-        self.d_name_var = self._make_copyable_field(det_grid, 1, 0, "Name:", width=16)
-        self.d_email_var = self._make_copyable_field(det_grid, 1, 1, "Email:", width=16)
-        self.d_phone_var = self._make_copyable_field(det_grid, 2, 0, "Phone:", width=16)
-        self.d_group_var = self._make_copyable_field(det_grid, 2, 1, "Group ID:", width=16)
-        self.d_gsize_var = self._make_copyable_field(det_grid, 3, 0, "Group Size:", width=16)
+        # 1) Applicant Fields (2 draggable horizontal columns!)
+        det_pane, dvars = self._build_details_paned(left_v)
+        self.d_tkt_var = dvars["tkt"]
+        self.d_cat_var = dvars["cat"]
+        self.d_name_var = dvars["name"]
+        self.d_email_var = dvars["email"]
+        self.d_phone_var = dvars["phone"]
+        self.d_group_var = dvars["group"]
+        self.d_gsize_var = dvars["gsize"]
+        left_v.add(det_pane, weight=1)
 
-        tk.Label(left_qa, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
-            row=1, column=0, columnspan=2, sticky="w"
-        )
+        # 2) Group Members
+        gm_wrap = tk.Frame(left_v)
+        tk.Label(gm_wrap, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").pack(anchor="w")
         self.g_members_box = scrolledtext.ScrolledText(
-            left_qa, height=2, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa"
+            gm_wrap, height=2, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa"
         )
-        self.g_members_box.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(1, 4))
+        self.g_members_box.pack(fill="both", expand=True)
         self.g_members_box.configure(state="disabled")
+        left_v.add(gm_wrap, weight=1)
 
-        tk.Label(left_qa, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").grid(
-            row=3, column=0, columnspan=2, sticky="w"
-        )
+        # 3) Payment Orders & Challans
+        pm_wrap = tk.Frame(left_v)
+        tk.Label(pm_wrap, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").pack(anchor="w")
         self.g_payments_box = scrolledtext.ScrolledText(
-            left_qa, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb"
+            pm_wrap, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb"
         )
-        self.g_payments_box.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(1, 4))
+        self.g_payments_box.pack(fill="both", expand=True)
         self.g_payments_box.configure(state="disabled")
+        left_v.add(pm_wrap, weight=1)
 
-        tk.Label(left_qa, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").grid(
-            row=5, column=0, sticky="w"
-        )
-        tk.Label(left_qa, text="Answer Sent:", font=("Segoe UI", 8, "bold"), fg="#15803d").grid(
-            row=5, column=1, sticky="w", padx=(4, 0)
-        )
+        # 4) Query Received <--> Answer Sent (horizontal draggable split!)
+        qa_h = ttk.PanedWindow(left_v, orient="horizontal")
+        left_v.add(qa_h, weight=2)
 
+        q_wrap = tk.Frame(qa_h)
+        tk.Label(q_wrap, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(anchor="w")
         self.q_box = scrolledtext.ScrolledText(
-            left_qa, height=3, wrap="word", font=("Segoe UI", 8), state="disabled", bg="#f8fafc"
+            q_wrap, height=3, wrap="word", font=("Segoe UI", 8), state="disabled", bg="#f8fafc"
         )
-        self.q_box.grid(row=6, column=0, sticky="nsew", padx=(0, 3))
+        self.q_box.pack(fill="both", expand=True)
+        qa_h.add(q_wrap, weight=1)
+
+        a_wrap = tk.Frame(qa_h)
+        tk.Label(a_wrap, text="Answer Sent:", font=("Segoe UI", 8, "bold"), fg="#15803d").pack(anchor="w")
         self.a_box = scrolledtext.ScrolledText(
-            left_qa, height=3, wrap="word", font=("Segoe UI", 8), state="disabled", bg="#f0fdf4"
+            a_wrap, height=3, wrap="word", font=("Segoe UI", 8), state="disabled", bg="#f0fdf4"
         )
-        self.a_box.grid(row=6, column=1, sticky="nsew", padx=(3, 0))
+        self.a_box.pack(fill="both", expand=True)
+        qa_h.add(a_wrap, weight=1)
 
-        # ---- RIGHT SIDE: Previous Tickets (Last 3 Asked & Replied) ----
-        right_qa = tk.Frame(qa)
-        right_qa.grid(row=0, column=1, sticky="nsew")
-        right_qa.rowconfigure(1, weight=1)
-        right_qa.columnconfigure(0, weight=1)
-
+        # ---- RIGHT PANE: Previous Tickets (draggable width!) ----
+        right_qa = tk.Frame(main_h)
         tk.Label(
             right_qa,
             text="Previous Tickets (Last 3 Asked & Replied):",
             font=("Segoe UI", 8, "bold"),
             fg="#7c3aed",
-        ).grid(row=0, column=0, sticky="w")
+        ).pack(anchor="w")
         self.prev_tickets_box = scrolledtext.ScrolledText(
-            right_qa, height=13, width=38, wrap="word", font=("Segoe UI", 8), bg="#f5f3ff"
+            right_qa, height=10, width=32, wrap="word", font=("Segoe UI", 8), bg="#f5f3ff"
         )
-        self.prev_tickets_box.grid(row=1, column=0, sticky="nsew", pady=(1, 0))
+        self.prev_tickets_box.pack(fill="both", expand=True, pady=(1, 0))
         self.prev_tickets_box.configure(state="disabled")
+        main_h.add(right_qa, weight=2)
 
-        logf = ttk.LabelFrame(self.tab_dash, text="Live Log", padding=6)
-        logf.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        # ---- LIVE LOG (draggable height!) ----
+        logf = ttk.LabelFrame(outer_v, text="Live Log", padding=4)
+        outer_v.add(logf, weight=1)
         self.log_box = scrolledtext.ScrolledText(
             logf,
+            height=5,
             wrap="word",
             font=("Consolas", 9),
             state="disabled",
@@ -1423,16 +1461,15 @@ class App:
         self.log_box.pack(fill="both", expand=True)
 
     def _build_templates_tab(self):
-        pane = tk.Frame(self.tab_tpl, padx=10, pady=10)
-        pane.pack(fill="both", expand=True)
-        pane.columnconfigure(1, weight=1)
-        pane.rowconfigure(0, weight=1)
+        pane = ttk.PanedWindow(self.tab_tpl, orient="horizontal")
+        pane.pack(fill="both", expand=True, padx=10, pady=10)
 
         left = ttk.LabelFrame(pane, text="Central Templates", padding=8)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         left.rowconfigure(0, weight=1)
+        left.columnconfigure(0, weight=1)
+        pane.add(left, weight=1)
 
-        self.tpl_listbox = tk.Listbox(left, width=28, font=("Segoe UI", 10), exportselection=False)
+        self.tpl_listbox = tk.Listbox(left, width=26, font=("Segoe UI", 10), exportselection=False)
         self.tpl_listbox.grid(row=0, column=0, sticky="nsew")
         self.tpl_listbox.bind("<<ListboxSelect>>", self._on_tpl_select)
 
@@ -1445,9 +1482,9 @@ class App:
         )
 
         right = ttk.LabelFrame(pane, text="Create / Edit Template (Shared with All Users)", padding=10)
-        right.grid(row=0, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
         right.rowconfigure(5, weight=1)
+        pane.add(right, weight=3)
 
         ttk.Label(right, text="Template Name:").grid(row=0, column=0, sticky="w")
         self.tpl_name_var = tk.StringVar()
@@ -1669,7 +1706,7 @@ class App:
         def _open():
             win = tk.Toplevel(self.root)
             win.title(f"Review Ticket {details.get('ticket_no', '')} — {pilgrim_name or 'Applicant'}")
-            win.geometry("1220x800" if attachment_url else "1020x760")
+            win.geometry("1240x820" if attachment_url else "1040x780")
             win.grab_set()
 
             # ===== TOP ACTION BAR (Always visible at the top) =====
@@ -1715,75 +1752,70 @@ class App:
                     bg="#2563eb", fg="white", font=("Segoe UI", 9, "bold"), padx=12, pady=5, relief="flat"
                 ).pack(side="right", padx=(0, 8))
 
-            # ===== MAIN CONTENT (Left: Details + Query + Reply | Middle/Right: Prev Tickets + Attachment) =====
-            body = tk.Frame(win)
+            # ===== FULLY DRAGGABLE MAIN SPLIT (Left <--> Right) =====
+            body = ttk.PanedWindow(win, orient="horizontal")
             body.pack(fill="both", expand=True, padx=10, pady=8)
 
-            left = tk.Frame(body)
-            left.pack(side="left", fill="both", expand=True)
+            # ---- LEFT SIDE (Vertical PanedWindow) ----
+            left_v = ttk.PanedWindow(body, orient="vertical")
+            body.add(left_v, weight=3)
 
-            df = ttk.LabelFrame(left, text="Applicant & Group Details (click Copy or select text)", padding=6)
-            df.pack(fill="x", pady=(0, 6))
-            df.columnconfigure((0, 1), weight=1)
+            # 1) Applicant Fields (2 draggable horizontal columns!)
+            det_pane, dvars = self._build_details_paned(left_v)
+            dvars["tkt"].set(details.get("ticket_no", ""))
+            dvars["cat"].set(details.get("category", ""))
+            dvars["name"].set(details.get("name", ""))
+            dvars["email"].set(details.get("email", ""))
+            dvars["phone"].set(details.get("phone", ""))
+            dvars["group"].set(details.get("group_id", ""))
+            dvars["gsize"].set(details.get("group_size", ""))
+            left_v.add(det_pane, weight=1)
 
-            v_tkt = self._make_copyable_field(df, 0, 0, "Ticket #:", width=16)
-            v_cat = self._make_copyable_field(df, 0, 1, "Category:", width=16)
-            v_name = self._make_copyable_field(df, 1, 0, "Name:", width=16)
-            v_email = self._make_copyable_field(df, 1, 1, "Email:", width=16)
-            v_phone = self._make_copyable_field(df, 2, 0, "Phone:", width=16)
-            v_grp = self._make_copyable_field(df, 2, 1, "Group ID:", width=16)
-            v_gsize = self._make_copyable_field(df, 3, 0, "Group Size:", width=16)
-
-            v_tkt.set(details.get("ticket_no", ""))
-            v_cat.set(details.get("category", ""))
-            v_name.set(details.get("name", ""))
-            v_email.set(details.get("email", ""))
-            v_phone.set(details.get("phone", ""))
-            v_grp.set(details.get("group_id", ""))
-            v_gsize.set(details.get("group_size", ""))
-
-            tk.Label(df, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
-                row=4, column=0, columnspan=2, sticky="w", pady=(3, 0)
-            )
-            gm_txt = scrolledtext.ScrolledText(df, height=2, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
-            gm_txt.grid(row=5, column=0, columnspan=2, sticky="ew")
+            # 2) Group Members
+            gm_wrap = tk.Frame(left_v)
+            tk.Label(gm_wrap, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").pack(anchor="w")
+            gm_txt = scrolledtext.ScrolledText(gm_wrap, height=2, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
+            gm_txt.pack(fill="both", expand=True)
             gm_txt.insert("1.0", details.get("group_members", "N/A"))
             gm_txt.configure(state="disabled")
+            left_v.add(gm_wrap, weight=1)
 
-            tk.Label(df, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").grid(
-                row=6, column=0, columnspan=2, sticky="w", pady=(3, 0)
-            )
-            pm_txt = scrolledtext.ScrolledText(df, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb")
-            pm_txt.grid(row=7, column=0, columnspan=2, sticky="ew")
+            # 3) Payment Orders & Challans
+            pm_wrap = tk.Frame(left_v)
+            tk.Label(pm_wrap, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").pack(anchor="w")
+            pm_txt = scrolledtext.ScrolledText(pm_wrap, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb")
+            pm_txt.pack(fill="both", expand=True)
             pm_txt.insert("1.0", details.get("payment_orders", "N/A"))
             pm_txt.configure(state="disabled")
+            left_v.add(pm_wrap, weight=1)
 
-            tk.Label(left, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(
-                anchor="w", pady=(2, 0)
-            )
-            q_txt = scrolledtext.ScrolledText(left, height=5, wrap="word", font=("Segoe UI", 9), bg="#f8fafc")
-            q_txt.pack(fill="x", pady=(2, 6))
+            # 4) Query Received
+            q_wrap = tk.Frame(left_v)
+            tk.Label(q_wrap, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").pack(anchor="w")
+            q_txt = scrolledtext.ScrolledText(q_wrap, height=4, wrap="word", font=("Segoe UI", 9), bg="#f8fafc")
+            q_txt.pack(fill="both", expand=True)
             q_txt.insert("1.0", query_text)
             q_txt.configure(state="disabled")
+            left_v.add(q_wrap, weight=2)
 
+            # 5) Template Picker + Editable Reply
+            a_wrap = tk.Frame(left_v)
             suggested_name, reason = pick_best_template(
                 query_text, self.store["templates"], self.store["active_template"]
             )
-
-            picker = tk.Frame(left)
-            picker.pack(fill="x", pady=(0, 4))
+            picker = tk.Frame(a_wrap)
+            picker.pack(fill="x", pady=(2, 2))
             tk.Label(picker, text="Select Template:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
             names = list(self.store["templates"].keys())
             pick_var = tk.StringVar(value=suggested_name)
-            combo = ttk.Combobox(picker, textvariable=pick_var, values=names, state="readonly", width=30)
+            combo = ttk.Combobox(picker, textvariable=pick_var, values=names, state="readonly", width=28)
             combo.pack(side="left")
             tk.Label(picker, text=f"  ({reason})", font=("Segoe UI", 8), fg="#475569").pack(side="left")
 
-            tk.Label(left, text="Reply to Send (editable):", font=("Segoe UI", 8, "bold"), fg="#15803d").pack(
-                anchor="w", pady=(2, 0)
-            )
-            a_txt = scrolledtext.ScrolledText(left, height=9, wrap="word", font=("Segoe UI", 10))
-            a_txt.pack(fill="both", expand=True, pady=(2, 0))
+            tk.Label(a_wrap, text="Reply to Send (editable):", font=("Segoe UI", 8, "bold"), fg="#15803d").pack(anchor="w")
+            a_txt = scrolledtext.ScrolledText(a_wrap, height=7, wrap="word", font=("Segoe UI", 10))
+            a_txt.pack(fill="both", expand=True)
+            left_v.add(a_wrap, weight=3)
 
             def _load_selected(_e=None):
                 tpl = self.store["templates"].get(pick_var.get(), "")
@@ -1793,25 +1825,24 @@ class App:
             combo.bind("<<ComboboxSelected>>", _load_selected)
             _load_selected()
 
-            # ===== RIGHT SIDE: PREVIOUS TICKETS + OPTIONAL ATTACHMENT =====
-            right_col = tk.Frame(body, width=400)
-            right_col.pack(side="right", fill="both", expand=False, padx=(10, 0))
-            right_col.pack_propagate(False)
+            # ---- RIGHT SIDE (Vertical PanedWindow: Prev Tickets <--> Attachment) ----
+            right_v = ttk.PanedWindow(body, orient="vertical")
+            body.add(right_v, weight=2)
 
             prev_frame = ttk.LabelFrame(
-                right_col, text="Previous Tickets (Last 3 Asked & Replied)", padding=5
+                right_v, text="Previous Tickets (Last 3 Asked & Replied)", padding=5
             )
-            prev_frame.pack(fill="both", expand=(not bool(attachment_url)), pady=(0, 6))
             pt_txt = scrolledtext.ScrolledText(
-                prev_frame, height=12 if attachment_url else 25, wrap="word", font=("Segoe UI", 8), bg="#f5f3ff"
+                prev_frame, height=10, wrap="word", font=("Segoe UI", 8), bg="#f5f3ff"
             )
             pt_txt.pack(fill="both", expand=True)
             pt_txt.insert("1.0", details.get("previous_tickets", "No previous tickets."))
             pt_txt.configure(state="disabled")
+            right_v.add(prev_frame, weight=1)
 
             if attachment_url:
-                att_frame = ttk.LabelFrame(right_col, text="Attachment Preview (Zoom / Scroll)", padding=6)
-                att_frame.pack(fill="both", expand=True)
+                att_frame = ttk.LabelFrame(right_v, text="Attachment Preview (Zoom / Scroll)", padding=6)
+                right_v.add(att_frame, weight=1)
 
                 zoom_bar = tk.Frame(att_frame)
                 zoom_bar.pack(fill="x", pady=(0, 4))
@@ -1850,8 +1881,8 @@ class App:
 
                     def _fit():
                         img = zoom_state["pil_img"]
-                        fit_w = 370 / max(1, img.width)
-                        fit_h = 340 / max(1, img.height)
+                        fit_w = max(200, att_frame.winfo_width() - 30) / max(1, img.width)
+                        fit_h = max(200, att_frame.winfo_height() - 60) / max(1, img.height)
                         zoom_state["scale"] = min(fit_w, fit_h, 1.0)
                         _render_img()
 
@@ -1867,14 +1898,14 @@ class App:
                     tk.Button(zoom_bar, text="Zoom +", command=lambda: _zoom(1.25), bg="#e2e8f0", relief="flat", padx=8).pack(side="left", padx=2)
                     tk.Button(zoom_bar, text="Zoom -", command=lambda: _zoom(0.8), bg="#e2e8f0", relief="flat", padx=8).pack(side="left", padx=2)
                     tk.Button(zoom_bar, text="Fit", command=_fit, bg="#e2e8f0", relief="flat", padx=8).pack(side="left", padx=2)
-                    win.after(80, _fit)
+                    win.after(120, _fit)
                 else:
                     msg = (
                         "PDF / non-image attachment detected.\n\nClick 'Open Attachment' above to view it."
                         if "pdf" in attachment_ctype or attachment_url.lower().endswith(".pdf")
                         else "Preview requires Pillow (pip install pillow).\n\nClick 'Open Attachment' above to view it."
                     )
-                    tk.Label(att_frame, text=msg, justify="center", wraplength=340, fg="#475569", font=("Segoe UI", 9)).pack(
+                    tk.Label(att_frame, text=msg, justify="center", wraplength=320, fg="#475569", font=("Segoe UI", 9)).pack(
                         expand=True, pady=24
                     )
 
