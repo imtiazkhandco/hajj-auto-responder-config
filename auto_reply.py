@@ -27,7 +27,7 @@ except ImportError:
 # ============================================================
 # VERSION, PATHS, CENTRAL API & EXE SUPPORT
 # ============================================================
-APP_VERSION = "1.9"
+APP_VERSION = "2.0"
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -371,7 +371,7 @@ def launch_browser_context(playwright, log_fn):
 
 
 # ============================================================
-# PLAYWRIGHT HELPERS: STRICT PENDING, CATEGORY, DETAILS, GROUP & ATTACHMENT
+# PLAYWRIGHT HELPERS: STRICT PENDING, CATEGORY, DETAILS, GROUP, PREV & ATTACHMENT
 # ============================================================
 def extract_total_pending(page, fallback: int) -> int:
     try:
@@ -502,6 +502,7 @@ def extract_ticket_details(page) -> dict:
         "group_size": "",
         "group_members": "",
         "payment_orders": "",
+        "previous_tickets": "",
     }
     try:
         raw = page.evaluate(
@@ -806,6 +807,102 @@ def extract_ticket_query(page) -> str:
     return "(Query text not found)"
 
 
+def extract_previous_tickets_with_replies(context, page, log_fn, max_tickets: int = 3) -> str:
+    """
+    Finds the 'Previous Queries' section on the current ticket page,
+    grabs up to `max_tickets` previous ticket cards (Ticket #, Date, Category,
+    Status, Question, and Open Ticket link), then opens each link in a background
+    tab to scrape the admin's previous reply.
+    """
+    try:
+        items = page.evaluate(
+            """(limit) => {
+                const results = [];
+                const bodyText = document.body.innerText || '';
+                if (!/previous\\s+queries/i.test(bodyText)) return results;
+
+                const links = Array.from(document.querySelectorAll('a[href]')).filter(a =>
+                    /open\\s+ticket/i.test((a.innerText || '').trim())
+                );
+
+                for (const a of links) {
+                    if (results.length >= limit) break;
+                    let card = a.parentElement;
+                    for (let i = 0; i < 6 && card; i++) {
+                        const txt = (card.innerText || '').trim();
+                        if (/\\bTKT-\\d{4}-\\d+\\b/i.test(txt) && txt.length > 20) {
+                            const tktMatch = txt.match(/\\b(TKT-\\d{4}-\\d+)\\b/i);
+                            const statusMatch = txt.match(/Status\\s*:\\s*([^\\n|]+)/i);
+                            const lines = txt.split('\\n').map(l => l.trim()).filter(Boolean);
+                            const qLines = lines.filter(l =>
+                                !/^TKT-\\d{4}-\\d+$/i.test(l) &&
+                                !/^status\\s*:/i.test(l) &&
+                                !/^open\\s+ticket$/i.test(l) &&
+                                !/^\\d{1,2}\\s+[A-Za-z]{3}\\s+\\d{4}/i.test(l)
+                            );
+                            results.push({
+                                ticket_no: tktMatch ? tktMatch[1] : 'Previous Ticket',
+                                status: statusMatch ? statusMatch[1].trim() : '',
+                                question: qLines.join(' ').slice(0, 350),
+                                url: a.href || ''
+                            });
+                            break;
+                        }
+                        card = card.parentElement;
+                    }
+                }
+                return results;
+            }""",
+            max_tickets,
+        )
+    except Exception as e:
+        log_fn(f"Previous tickets scan error: {e}")
+        return "Could not read previous tickets."
+
+    if not items:
+        return "No previous tickets found."
+
+    formatted = []
+    for idx, item in enumerate(items, start=1):
+        reply_text = "(No reply found)"
+        url = item.get("url", "")
+        if url:
+            bg_page = None
+            try:
+                bg_page = context.new_page()
+                bg_page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                bg_page.wait_for_timeout(1200)
+                reply_text = bg_page.evaluate(
+                    """() => {
+                        const ta = document.getElementById('admin_remarks') || document.querySelector('textarea[name="admin_remarks"]');
+                        if (ta && (ta.value || '').trim()) {
+                            return ta.value.trim();
+                        }
+                        const text = (document.body.innerText || '').replace(/\\r/g, '');
+                        const m = text.match(/(?:Official\\s+Response|Admin\\s+Remarks?|Response\\s+Sent|Reply\\s+Sent)\\s*:?\\s*\\n+([\\s\\S]{5,800}?)(?:\\n+(?:Timeline\\s+Log|Processing\\s+Info|Process\\s+&\\s+Respond|Back\\s+to\\s+Query)|$)/i);
+                        if (m) return m[1].replace(/\\s+/g, ' ').trim();
+                        return '';
+                    }"""
+                ) or "(No reply recorded)"
+            except Exception:
+                reply_text = "(Could not load reply)"
+            finally:
+                if bg_page is not None:
+                    try:
+                        bg_page.close()
+                    except Exception:
+                        pass
+
+        status_str = f" [{item['status']}]" if item.get("status") else ""
+        formatted.append(
+            f"--- #{idx}: {item['ticket_no']}{status_str} ---\n"
+            f"Asked: {item.get('question', '')}\n"
+            f"Reply: {reply_text.strip()[:450]}\n"
+        )
+
+    return "\n".join(formatted).strip()
+
+
 def extract_ticket_attachment(page) -> str:
     """
     Finds the 'View / Download Attachment' URL strictly inside the current
@@ -910,8 +1007,8 @@ class App:
         self.root.title(
             f"Hajj Auto-Responder v{APP_VERSION} — Developed By Imtiaz Khan IT Cell"
         )
-        self.root.geometry("980x880")
-        self.root.minsize(840, 720)
+        self.root.geometry("1080x880")
+        self.root.minsize(900, 720)
 
         self.store = load_template_store()
         self.stop_event = threading.Event()
@@ -1109,11 +1206,11 @@ class App:
         )
         self.badge.pack(side="right")
 
-    def _make_copyable_field(self, parent, row, col, label_text: str, width: int = 24):
+    def _make_copyable_field(self, parent, row, col, label_text: str, width: int = 16):
         f = tk.Frame(parent)
-        f.grid(row=row, column=col, sticky="ew", padx=(0, 8), pady=2)
+        f.grid(row=row, column=col, sticky="ew", padx=(0, 6), pady=2)
         f.columnconfigure(1, weight=1)
-        tk.Label(f, text=label_text, font=("Segoe UI", 8, "bold"), fg="#475569", width=11, anchor="w").grid(
+        tk.Label(f, text=label_text, font=("Segoe UI", 8, "bold"), fg="#475569", width=10, anchor="w").grid(
             row=0, column=0, sticky="w"
         )
         var = tk.StringVar(value="")
@@ -1123,10 +1220,10 @@ class App:
             state="readonly",
             readonlybackground="#f8fafc",
             fg="#0f172a",
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 8),
             width=width,
         )
-        ent.grid(row=0, column=1, sticky="ew", padx=(0, 3))
+        ent.grid(row=0, column=1, sticky="ew", padx=(0, 2))
         tk.Button(
             f,
             text="Copy",
@@ -1135,7 +1232,7 @@ class App:
             bg="#e2e8f0",
             fg="#0f172a",
             relief="flat",
-            padx=5,
+            padx=4,
             pady=1,
         ).grid(row=0, column=2)
         return var
@@ -1202,6 +1299,11 @@ class App:
         self.fetch_group_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             row2, text="Fetch Group Details", variable=self.fetch_group_var
+        ).pack(side="left", padx=(0, 8))
+
+        self.fetch_prev_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            row2, text="Fetch Prev. Replies", variable=self.fetch_prev_var
         ).pack(side="left", padx=(0, 10))
 
         self.start_btn = tk.Button(
@@ -1233,56 +1335,80 @@ class App:
         self.lbl_err = self._card(stats, 3, "ERRORS", "0", "#b91c1c", "#fef2f2")
 
         qa = ttk.LabelFrame(
-            self.tab_dash, text="Current / Last Ticket — Copyable Applicant & Group Details", padding=8
+            self.tab_dash, text="Current / Last Ticket — Compact Details & Previous Tickets", padding=6
         )
         qa.pack(fill="x", padx=8, pady=(0, 6))
-        qa.columnconfigure((0, 1), weight=1)
+        qa.columnconfigure(0, weight=3)
+        qa.columnconfigure(1, weight=2)
 
-        det_grid = tk.Frame(qa)
-        det_grid.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        # ---- LEFT SIDE: Compact Applicant, Group, Payment & Query/Answer ----
+        left_qa = tk.Frame(qa)
+        left_qa.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left_qa.columnconfigure((0, 1), weight=1)
+
+        det_grid = tk.Frame(left_qa)
+        det_grid.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
         det_grid.columnconfigure((0, 1), weight=1)
 
-        self.d_tkt_var = self._make_copyable_field(det_grid, 0, 0, "Ticket #:")
-        self.d_cat_var = self._make_copyable_field(det_grid, 0, 1, "Category:")
-        self.d_name_var = self._make_copyable_field(det_grid, 1, 0, "Name:")
-        self.d_email_var = self._make_copyable_field(det_grid, 1, 1, "Email:")
-        self.d_phone_var = self._make_copyable_field(det_grid, 2, 0, "Phone:")
-        self.d_group_var = self._make_copyable_field(det_grid, 2, 1, "Group ID:")
-        self.d_gsize_var = self._make_copyable_field(det_grid, 3, 0, "Group Size:")
+        self.d_tkt_var = self._make_copyable_field(det_grid, 0, 0, "Ticket #:", width=16)
+        self.d_cat_var = self._make_copyable_field(det_grid, 0, 1, "Category:", width=16)
+        self.d_name_var = self._make_copyable_field(det_grid, 1, 0, "Name:", width=16)
+        self.d_email_var = self._make_copyable_field(det_grid, 1, 1, "Email:", width=16)
+        self.d_phone_var = self._make_copyable_field(det_grid, 2, 0, "Phone:", width=16)
+        self.d_group_var = self._make_copyable_field(det_grid, 2, 1, "Group ID:", width=16)
+        self.d_gsize_var = self._make_copyable_field(det_grid, 3, 0, "Group Size:", width=16)
 
-        tk.Label(qa, text="Group Members (Names & CNICs, selectable):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
+        tk.Label(left_qa, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
             row=1, column=0, columnspan=2, sticky="w"
         )
         self.g_members_box = scrolledtext.ScrolledText(
-            qa, height=3, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa"
+            left_qa, height=2, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa"
         )
-        self.g_members_box.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(1, 6))
+        self.g_members_box.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(1, 4))
         self.g_members_box.configure(state="disabled")
 
-        tk.Label(qa, text="Payment Orders & Challans (selectable):", font=("Segoe UI", 8, "bold"), fg="#b45309").grid(
+        tk.Label(left_qa, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").grid(
             row=3, column=0, columnspan=2, sticky="w"
         )
         self.g_payments_box = scrolledtext.ScrolledText(
-            qa, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb"
+            left_qa, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb"
         )
-        self.g_payments_box.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(1, 6))
+        self.g_payments_box.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(1, 4))
         self.g_payments_box.configure(state="disabled")
 
-        tk.Label(qa, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").grid(
+        tk.Label(left_qa, text="Query Received:", font=("Segoe UI", 8, "bold"), fg="#2563eb").grid(
             row=5, column=0, sticky="w"
         )
-        tk.Label(qa, text="Answer Sent:", font=("Segoe UI", 8, "bold"), fg="#15803d").grid(
-            row=5, column=1, sticky="w", padx=(8, 0)
+        tk.Label(left_qa, text="Answer Sent:", font=("Segoe UI", 8, "bold"), fg="#15803d").grid(
+            row=5, column=1, sticky="w", padx=(4, 0)
         )
 
         self.q_box = scrolledtext.ScrolledText(
-            qa, height=3, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f8fafc"
+            left_qa, height=3, wrap="word", font=("Segoe UI", 8), state="disabled", bg="#f8fafc"
         )
-        self.q_box.grid(row=6, column=0, sticky="nsew", padx=(0, 4))
+        self.q_box.grid(row=6, column=0, sticky="nsew", padx=(0, 3))
         self.a_box = scrolledtext.ScrolledText(
-            qa, height=3, wrap="word", font=("Segoe UI", 9), state="disabled", bg="#f0fdf4"
+            left_qa, height=3, wrap="word", font=("Segoe UI", 8), state="disabled", bg="#f0fdf4"
         )
-        self.a_box.grid(row=6, column=1, sticky="nsew", padx=(4, 0))
+        self.a_box.grid(row=6, column=1, sticky="nsew", padx=(3, 0))
+
+        # ---- RIGHT SIDE: Previous Tickets (Last 3 Asked & Replied) ----
+        right_qa = tk.Frame(qa)
+        right_qa.grid(row=0, column=1, sticky="nsew")
+        right_qa.rowconfigure(1, weight=1)
+        right_qa.columnconfigure(0, weight=1)
+
+        tk.Label(
+            right_qa,
+            text="Previous Tickets (Last 3 Asked & Replied):",
+            font=("Segoe UI", 8, "bold"),
+            fg="#7c3aed",
+        ).grid(row=0, column=0, sticky="w")
+        self.prev_tickets_box = scrolledtext.ScrolledText(
+            right_qa, height=13, width=38, wrap="word", font=("Segoe UI", 8), bg="#f5f3ff"
+        )
+        self.prev_tickets_box.grid(row=1, column=0, sticky="nsew", pady=(1, 0))
+        self.prev_tickets_box.configure(state="disabled")
 
         logf = ttk.LabelFrame(self.tab_dash, text="Live Log", padding=6)
         logf.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -1543,7 +1669,7 @@ class App:
         def _open():
             win = tk.Toplevel(self.root)
             win.title(f"Review Ticket {details.get('ticket_no', '')} — {pilgrim_name or 'Applicant'}")
-            win.geometry("1120x800" if attachment_url else "800x760")
+            win.geometry("1220x800" if attachment_url else "1020x760")
             win.grab_set()
 
             # ===== TOP ACTION BAR (Always visible at the top) =====
@@ -1589,7 +1715,7 @@ class App:
                     bg="#2563eb", fg="white", font=("Segoe UI", 9, "bold"), padx=12, pady=5, relief="flat"
                 ).pack(side="right", padx=(0, 8))
 
-            # ===== MAIN CONTENT (Left: Details + Query + Reply | Right: Attachment) =====
+            # ===== MAIN CONTENT (Left: Details + Query + Reply | Middle/Right: Prev Tickets + Attachment) =====
             body = tk.Frame(win)
             body.pack(fill="both", expand=True, padx=10, pady=8)
 
@@ -1600,13 +1726,13 @@ class App:
             df.pack(fill="x", pady=(0, 6))
             df.columnconfigure((0, 1), weight=1)
 
-            v_tkt = self._make_copyable_field(df, 0, 0, "Ticket #:")
-            v_cat = self._make_copyable_field(df, 0, 1, "Category:")
-            v_name = self._make_copyable_field(df, 1, 0, "Name:")
-            v_email = self._make_copyable_field(df, 1, 1, "Email:")
-            v_phone = self._make_copyable_field(df, 2, 0, "Phone:")
-            v_grp = self._make_copyable_field(df, 2, 1, "Group ID:")
-            v_gsize = self._make_copyable_field(df, 3, 0, "Group Size:")
+            v_tkt = self._make_copyable_field(df, 0, 0, "Ticket #:", width=16)
+            v_cat = self._make_copyable_field(df, 0, 1, "Category:", width=16)
+            v_name = self._make_copyable_field(df, 1, 0, "Name:", width=16)
+            v_email = self._make_copyable_field(df, 1, 1, "Email:", width=16)
+            v_phone = self._make_copyable_field(df, 2, 0, "Phone:", width=16)
+            v_grp = self._make_copyable_field(df, 2, 1, "Group ID:", width=16)
+            v_gsize = self._make_copyable_field(df, 3, 0, "Group Size:", width=16)
 
             v_tkt.set(details.get("ticket_no", ""))
             v_cat.set(details.get("category", ""))
@@ -1617,17 +1743,17 @@ class App:
             v_gsize.set(details.get("group_size", ""))
 
             tk.Label(df, text="Group Members (Names & CNICs):", font=("Segoe UI", 8, "bold"), fg="#0f766e").grid(
-                row=4, column=0, columnspan=2, sticky="w", pady=(4, 0)
+                row=4, column=0, columnspan=2, sticky="w", pady=(3, 0)
             )
-            gm_txt = scrolledtext.ScrolledText(df, height=3, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
+            gm_txt = scrolledtext.ScrolledText(df, height=2, wrap="word", font=("Segoe UI", 8), bg="#f0fdfa")
             gm_txt.grid(row=5, column=0, columnspan=2, sticky="ew")
             gm_txt.insert("1.0", details.get("group_members", "N/A"))
             gm_txt.configure(state="disabled")
 
             tk.Label(df, text="Payment Orders & Challans:", font=("Segoe UI", 8, "bold"), fg="#b45309").grid(
-                row=6, column=0, columnspan=2, sticky="w", pady=(4, 0)
+                row=6, column=0, columnspan=2, sticky="w", pady=(3, 0)
             )
-            pm_txt = scrolledtext.ScrolledText(df, height=3, wrap="word", font=("Segoe UI", 8), bg="#fffbeb")
+            pm_txt = scrolledtext.ScrolledText(df, height=2, wrap="word", font=("Segoe UI", 8), bg="#fffbeb")
             pm_txt.grid(row=7, column=0, columnspan=2, sticky="ew")
             pm_txt.insert("1.0", details.get("payment_orders", "N/A"))
             pm_txt.configure(state="disabled")
@@ -1667,13 +1793,27 @@ class App:
             combo.bind("<<ComboboxSelected>>", _load_selected)
             _load_selected()
 
-            # ===== RIGHT PANEL: ZOOMABLE ATTACHMENT PREVIEW =====
-            if attachment_url:
-                right = ttk.LabelFrame(body, text="Attachment Preview (Zoom / Scroll)", padding=6, width=400)
-                right.pack(side="right", fill="both", expand=False, padx=(10, 0))
-                right.pack_propagate(False)
+            # ===== RIGHT SIDE: PREVIOUS TICKETS + OPTIONAL ATTACHMENT =====
+            right_col = tk.Frame(body, width=400)
+            right_col.pack(side="right", fill="both", expand=False, padx=(10, 0))
+            right_col.pack_propagate(False)
 
-                zoom_bar = tk.Frame(right)
+            prev_frame = ttk.LabelFrame(
+                right_col, text="Previous Tickets (Last 3 Asked & Replied)", padding=5
+            )
+            prev_frame.pack(fill="both", expand=(not bool(attachment_url)), pady=(0, 6))
+            pt_txt = scrolledtext.ScrolledText(
+                prev_frame, height=12 if attachment_url else 25, wrap="word", font=("Segoe UI", 8), bg="#f5f3ff"
+            )
+            pt_txt.pack(fill="both", expand=True)
+            pt_txt.insert("1.0", details.get("previous_tickets", "No previous tickets."))
+            pt_txt.configure(state="disabled")
+
+            if attachment_url:
+                att_frame = ttk.LabelFrame(right_col, text="Attachment Preview (Zoom / Scroll)", padding=6)
+                att_frame.pack(fill="both", expand=True)
+
+                zoom_bar = tk.Frame(att_frame)
                 zoom_bar.pack(fill="x", pady=(0, 4))
 
                 zoom_state = {"scale": 1.0, "pil_img": None, "tk_img": None}
@@ -1688,9 +1828,9 @@ class App:
                         zoom_state["pil_img"] = None
 
                 if zoom_state["pil_img"] is not None:
-                    canvas = tk.Canvas(right, bg="#0f172a", highlightthickness=0)
-                    v_sb = ttk.Scrollbar(right, orient="vertical", command=canvas.yview)
-                    h_sb = ttk.Scrollbar(right, orient="horizontal", command=canvas.xview)
+                    canvas = tk.Canvas(att_frame, bg="#0f172a", highlightthickness=0)
+                    v_sb = ttk.Scrollbar(att_frame, orient="vertical", command=canvas.yview)
+                    h_sb = ttk.Scrollbar(att_frame, orient="horizontal", command=canvas.xview)
                     canvas.configure(yscrollcommand=v_sb.set, xscrollcommand=h_sb.set)
 
                     v_sb.pack(side="right", fill="y")
@@ -1711,7 +1851,7 @@ class App:
                     def _fit():
                         img = zoom_state["pil_img"]
                         fit_w = 370 / max(1, img.width)
-                        fit_h = 580 / max(1, img.height)
+                        fit_h = 340 / max(1, img.height)
                         zoom_state["scale"] = min(fit_w, fit_h, 1.0)
                         _render_img()
 
@@ -1734,8 +1874,8 @@ class App:
                         if "pdf" in attachment_ctype or attachment_url.lower().endswith(".pdf")
                         else "Preview requires Pillow (pip install pillow).\n\nClick 'Open Attachment' above to view it."
                     )
-                    tk.Label(right, text=msg, justify="center", wraplength=340, fg="#475569", font=("Segoe UI", 9)).pack(
-                        expand=True, pady=40
+                    tk.Label(att_frame, text=msg, justify="center", wraplength=340, fg="#475569", font=("Segoe UI", 9)).pack(
+                        expand=True, pady=24
                     )
 
             win.protocol("WM_DELETE_WINDOW", _skip)
@@ -1781,6 +1921,7 @@ class App:
             for box, content in (
                 (self.g_members_box, details.get("group_members", "")),
                 (self.g_payments_box, details.get("payment_orders", "")),
+                (self.prev_tickets_box, details.get("previous_tickets", "")),
                 (self.q_box, query),
                 (self.a_box, answer),
             ):
@@ -1944,6 +2085,14 @@ class App:
                             details["group_size"] = "Skipped"
                             details["group_members"] = ""
                             details["payment_orders"] = ""
+
+                        if self.fetch_prev_var.get():
+                            self.log("Checking previous tickets (up to 3) in background...")
+                            details["previous_tickets"] = extract_previous_tickets_with_replies(
+                                context, page, self.log, max_tickets=3
+                            )
+                        else:
+                            details["previous_tickets"] = "Skipped"
 
                         self.update_qa(details, query_text, "(Preparing reply...)")
 
